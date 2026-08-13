@@ -1,0 +1,10 @@
+# Something in this machine's ambient environment sets HOST_CC=gcc-14 (Homebrew GCC).
+# cc-rs prefers HOST_CC over CC, and GCC can't compile Apple's os_log.h (it needs Clang's
+# __builtin_os_log_format builtins) — so the oslog crate's build script fails under it.
+# Force Apple Clang for any C shim this crate graph needs to compile.
+[env]
+# `force = true` is required — cargo's [env] table otherwise only sets a var when it's
+# *absent* from the environment, and HOST_CC is already set (to gcc-14) ambiently here.
+HOST_CC = { value = "clang", force = true }
+CC = { value = "clang", force = true }
+CXX = { value = "clang++", force = true }
