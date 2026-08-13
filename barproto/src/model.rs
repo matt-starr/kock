@@ -1,0 +1,304 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::ptr::NonNull;
+use std::time::Duration;
+
+use accessibility_sys::{
+    kAXApplicationActivatedNotification, kAXErrorSuccess, kAXFocusedWindowChangedNotification,
+    kAXTitleChangedNotification, kAXUIElementDestroyedNotification, kAXWindowCreatedNotification,
+    kAXWindowDeminiaturizedNotification, kAXWindowMiniaturizedNotification,
+    AXObserverAddNotification, AXObserverCreate, AXObserverGetRunLoopSource, AXObserverRef,
+    AXUIElementCreateApplication, AXUIElementRef,
+};
+use block2::RcBlock;
+use core_foundation::base::TCFType;
+use core_foundation::runloop::{CFRunLoop, CFRunLoopSource};
+use core_foundation::string::CFString;
+use core_foundation_sys::base::{CFRelease, CFTypeRef};
+use core_foundation_sys::runloop::kCFRunLoopDefaultMode;
+use core_foundation_sys::string::CFStringRef;
+use dispatch2::{DispatchQueue, DispatchRetained};
+use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
+use objc2_foundation::{NSNotification, NSString as ObjcNSString};
+
+use crate::ax;
+
+// Every 1-3s per the handover; this is the *authoritative* rebuild, not an optimisation —
+// AXObserver notifications are lossy hints that a refresh is due, never applied as deltas.
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone)]
+pub struct WindowInfo {
+    pub window_id: u32,
+    pub pid: i32,
+    pub app_name: String,
+    pub title: String,
+    pub subrole: String,
+    pub minimized: bool,
+}
+
+thread_local! {
+    // Everything below is main-thread-only state: poll results always arrive via
+    // `DispatchQueue::main().exec_async`, and observer setup/callbacks run on the main
+    // thread too (see `ensure_observer`) — so plain `RefCell`s are enough, no locking.
+    static CURRENT: RefCell<Vec<WindowInfo>> = const { RefCell::new(Vec::new()) };
+    static SCHEDULER: RefCell<Option<(DispatchRetained<DispatchQueue>, fn())>> =
+        const { RefCell::new(None) };
+    static OBSERVERS: RefCell<HashMap<i32, ObserverHandle>> = RefCell::new(HashMap::new());
+}
+
+pub fn current() -> Vec<WindowInfo> {
+    CURRENT.with(|c| c.borrow().clone())
+}
+
+/// Starts the reconciliation poll on a dedicated serial queue and keeps it running for the
+/// process lifetime, and wires up AXObserver-triggered early refreshes alongside it.
+/// `on_update` is called on the main thread after each cycle publishes a fresh model — a
+/// plain fn pointer (not a capturing closure) so it trivially satisfies the `Send + 'static`
+/// bounds GCD's async dispatch requires, no Rc/Arc gymnastics needed.
+pub fn start(on_update: fn()) {
+    let ax_queue = DispatchQueue::new("com.barproto.ax", None);
+    SCHEDULER.with(|s| *s.borrow_mut() = Some((ax_queue.clone(), on_update)));
+
+    schedule_cycle(ax_queue);
+
+    subscribe_workspace_notifications();
+    for app in NSWorkspace::sharedWorkspace().runningApplications().iter() {
+        if app.activationPolicy() == NSApplicationActivationPolicy::Regular {
+            ensure_observer(app.processIdentifier());
+        }
+    }
+}
+
+/// AXObserver notifications never carry their own re-read of state — they're the "hint that
+/// a refresh is due" half of the model. This runs one extra cycle immediately, alongside
+/// (not instead of) the regular timer.
+fn trigger_refresh_now() {
+    SCHEDULER.with(|s| {
+        if let Some((ax_queue, _)) = s.borrow().as_ref() {
+            run_cycle(ax_queue.clone());
+        }
+    });
+}
+
+/// Click-to-raise. Called from the main thread (a button action always fires there); looks
+/// up which pid owns `window_id` from the last-published model, then hops to the AX queue —
+/// `ax::raise` is blocking IPC same as everything else in that module.
+pub fn raise(window_id: u32) {
+    let Some(pid) = CURRENT.with(|c| {
+        c.borrow()
+            .iter()
+            .find(|w| w.window_id == window_id)
+            .map(|w| w.pid)
+    }) else {
+        return;
+    };
+    SCHEDULER.with(|s| {
+        if let Some((ax_queue, _)) = s.borrow().as_ref() {
+            ax_queue.exec_async(move || ax::raise(pid, window_id));
+        }
+    });
+}
+
+fn run_cycle(ax_queue: DispatchRetained<DispatchQueue>) {
+    // The AX enumeration below is blocking IPC into every other app on the system — it must
+    // never run on the main thread, hence handing it to this dedicated serial queue.
+    ax_queue.exec_async(move || {
+        let windows = poll_once();
+        DispatchQueue::main().exec_async(move || {
+            CURRENT.with(|c| *c.borrow_mut() = windows);
+            SCHEDULER.with(|s| {
+                if let Some((_, on_update)) = s.borrow().as_ref() {
+                    on_update();
+                }
+            });
+        });
+    });
+}
+
+fn schedule_cycle(ax_queue: DispatchRetained<DispatchQueue>) {
+    run_cycle(ax_queue.clone());
+    let _ = DispatchQueue::main().after(
+        POLL_INTERVAL.try_into().expect("POLL_INTERVAL fits in a DispatchTime delta"),
+        move || schedule_cycle(ax_queue),
+    );
+}
+
+struct ObserverHandle {
+    observer: AXObserverRef,
+    run_loop_source: CFRunLoopSource,
+}
+
+const AX_NOTIFICATIONS: [&str; 7] = [
+    kAXWindowCreatedNotification,
+    kAXUIElementDestroyedNotification,
+    kAXTitleChangedNotification,
+    kAXWindowMiniaturizedNotification,
+    kAXWindowDeminiaturizedNotification,
+    kAXFocusedWindowChangedNotification,
+    kAXApplicationActivatedNotification,
+];
+
+// AXObserverCreate/AddNotification are registration calls (subscribe-and-return), not
+// attribute reads that block waiting on the target app's current state — unlike the poll
+// above, keeping these on the main thread is a deliberate, bounded exception to "never call
+// AX off the AX queue", not an oversight.
+fn ensure_observer(pid: i32) {
+    if OBSERVERS.with(|o| o.borrow().contains_key(&pid)) {
+        return;
+    }
+
+    let mut observer: AXObserverRef = std::ptr::null_mut();
+    let err = unsafe { AXObserverCreate(pid, ax_observer_callback, &mut observer) };
+    if err != kAXErrorSuccess || observer.is_null() {
+        return;
+    }
+
+    let app_element = unsafe { AXUIElementCreateApplication(pid) };
+    if app_element.is_null() {
+        unsafe { CFRelease(observer as CFTypeRef) };
+        return;
+    }
+
+    for notification in AX_NOTIFICATIONS {
+        let name = CFString::new(notification);
+        unsafe {
+            AXObserverAddNotification(
+                observer,
+                app_element,
+                name.as_concrete_TypeRef(),
+                std::ptr::null_mut(),
+            )
+        };
+    }
+    unsafe { CFRelease(app_element as CFTypeRef) };
+
+    let raw_source = unsafe { AXObserverGetRunLoopSource(observer) };
+    let run_loop_source = unsafe { CFRunLoopSource::wrap_under_get_rule(raw_source) };
+    CFRunLoop::get_current().add_source(&run_loop_source, unsafe { kCFRunLoopDefaultMode });
+
+    OBSERVERS.with(|o| {
+        o.borrow_mut().insert(
+            pid,
+            ObserverHandle {
+                observer,
+                run_loop_source,
+            },
+        )
+    });
+}
+
+fn teardown_observer(pid: i32) {
+    let Some(handle) = OBSERVERS.with(|o| o.borrow_mut().remove(&pid)) else {
+        return;
+    };
+    CFRunLoop::get_current().remove_source(&handle.run_loop_source, unsafe {
+        kCFRunLoopDefaultMode
+    });
+    unsafe { CFRelease(handle.observer as CFTypeRef) };
+}
+
+// No per-notification handling or refcon needed — any event at all just means "something
+// changed, re-poll soon"; the reconciliation poll is what actually re-derives truth.
+unsafe extern "C" fn ax_observer_callback(
+    _observer: AXObserverRef,
+    _element: AXUIElementRef,
+    _notification: CFStringRef,
+    _refcon: *mut c_void,
+) {
+    trigger_refresh_now();
+}
+
+fn subscribe_workspace_notifications() {
+    let center = NSWorkspace::sharedWorkspace().notificationCenter();
+
+    let launch_block = RcBlock::new(move |note: NonNull<NSNotification>| {
+        let note = unsafe { note.as_ref() };
+        if let Some(app) = notification_app(note) {
+            if app.activationPolicy() == NSApplicationActivationPolicy::Regular {
+                ensure_observer(app.processIdentifier());
+                trigger_refresh_now();
+            }
+        }
+    });
+    let _ = unsafe {
+        center.addObserverForName_object_queue_usingBlock(
+            Some(objc2_app_kit::NSWorkspaceDidLaunchApplicationNotification),
+            None,
+            None,
+            &launch_block,
+        )
+    };
+    std::mem::forget(launch_block);
+
+    let terminate_block = RcBlock::new(move |note: NonNull<NSNotification>| {
+        let note = unsafe { note.as_ref() };
+        if let Some(app) = notification_app(note) {
+            teardown_observer(app.processIdentifier());
+            trigger_refresh_now();
+        }
+    });
+    let _ = unsafe {
+        center.addObserverForName_object_queue_usingBlock(
+            Some(objc2_app_kit::NSWorkspaceDidTerminateApplicationNotification),
+            None,
+            None,
+            &terminate_block,
+        )
+    };
+    // Leaking the block/observer tokens is fine here: barproto runs for the process
+    // lifetime and never tears these down.
+    std::mem::forget(terminate_block);
+}
+
+fn notification_app(note: &NSNotification) -> Option<objc2::rc::Retained<NSRunningApplication>> {
+    let user_info = note.userInfo()?;
+    let key: &ObjcNSString = unsafe { objc2_app_kit::NSWorkspaceApplicationKey };
+    let obj = user_info.objectForKey(key)?;
+    obj.downcast::<NSRunningApplication>().ok()
+}
+
+/// Runs synchronously on whatever thread calls it — callers are responsible for keeping this
+/// off the main thread. Rebuilds the whole window list from scratch every time; see the
+/// module doc comment on `start` for why deltas from observers are never applied directly.
+fn poll_once() -> Vec<WindowInfo> {
+    let mut windows = Vec::new();
+
+    // NSRunningApplication's properties are documented as thread-safe/atomic reads (they
+    // just lag the main run loop by one turn), so this is fine to call from here — unlike
+    // the AX calls below, it's not blocking IPC into another process.
+    for app in NSWorkspace::sharedWorkspace().runningApplications().iter() {
+        if app.activationPolicy() != NSApplicationActivationPolicy::Regular {
+            continue;
+        }
+        let pid = app.processIdentifier();
+        let app_name = app.localizedName().map(|s| s.to_string()).unwrap_or_default();
+
+        for window in ax::windows_for_pid(pid) {
+            if let Some(window_id) = ax::window_id(window) {
+                let subrole = ax::subrole(window);
+                if is_real_window(&subrole) {
+                    windows.push(WindowInfo {
+                        window_id,
+                        pid,
+                        app_name: app_name.clone(),
+                        title: ax::title(window).unwrap_or_default(),
+                        subrole: subrole.expect("is_real_window guarantees Some"),
+                        minimized: ax::minimized(window),
+                    });
+                }
+            }
+            ax::release_window(window);
+        }
+    }
+
+    windows
+}
+
+// Learned from the Phase 1 axrecon logs, not guessed: a missing subrole (Finder's desktop
+// window) and `AXUnknown` (kitty's phantom empty-title window alongside its real one) both
+// show up as clutter that isn't a real, raisable user window.
+fn is_real_window(subrole: &Option<String>) -> bool {
+    !matches!(subrole.as_deref(), None | Some("AXUnknown"))
+}
