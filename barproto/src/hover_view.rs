@@ -1,0 +1,258 @@
+use std::cell::RefCell;
+
+use objc2::rc::Retained;
+use objc2::{define_class, msg_send, sel, AnyThread, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{
+    NSBackingStoreType, NSButton, NSEvent, NSMainMenuWindowLevel, NSPanel, NSTextAlignment,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindowCollectionBehavior, NSWindowStyleMask,
+};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+
+use crate::model::AppWindows;
+use crate::{model, BUTTONS, BUTTON_TARGET, PANEL};
+
+const ROW_HEIGHT: f64 = 22.0;
+const ROW_WIDTH: f64 = 220.0;
+const ROW_PADDING: f64 = 4.0;
+
+struct Popup {
+    pid: i32,
+    panel: Retained<NSPanel>,
+    // Captured once at popup-creation time — used by `maybe_close` to tell "still hovering
+    // the icon that opened this" apart from "moved on entirely", without re-deriving it.
+    icon_frame_screen: NSRect,
+}
+
+thread_local! {
+    static HOVERED_PID: RefCell<Option<i32>> = const { RefCell::new(None) };
+    static POPUP: RefCell<Option<Popup>> = const { RefCell::new(None) };
+}
+
+fn rect_contains(rect: NSRect, point: NSPoint) -> bool {
+    point.x >= rect.origin.x
+        && point.x <= rect.origin.x + rect.size.width
+        && point.y >= rect.origin.y
+        && point.y <= rect.origin.y + rect.size.height
+}
+
+pub fn is_hovered(pid: i32) -> bool {
+    HOVERED_PID.with(|h| *h.borrow() == Some(pid))
+}
+
+/// Called after every `render_windows` rebuild. An app that quits mid-hover tears down its
+/// button and tracking area without the pointer ever actually crossing out of them, so
+/// AppKit never sends a real `mouseExited:` — this is what catches that case instead.
+pub fn reconcile(apps: &[AppWindows]) {
+    let stale = HOVERED_PID.with(|h| match *h.borrow() {
+        Some(pid) => !apps.iter().any(|a| a.pid == pid),
+        None => false,
+    });
+    if stale {
+        HOVERED_PID.with(|h| *h.borrow_mut() = None);
+        close_popup();
+    }
+}
+
+fn set_icon_highlighted(pid: i32, highlighted: bool) {
+    BUTTONS.with(|b| {
+        for button in b.borrow().iter() {
+            if button.tag() as i32 == pid {
+                button.setBordered(highlighted);
+            }
+        }
+    });
+}
+
+pub fn close_popup() {
+    POPUP.with(|p| {
+        if let Some(popup) = p.borrow_mut().take() {
+            popup.panel.orderOut(None);
+        }
+    });
+}
+
+/// Shared by both the icon's and the popup's own `mouseExited:` — either can be the region
+/// the pointer just left, and in both cases the rule is the same: close immediately, no
+/// timeout, unless the pointer has landed in the *other* region (icon <-> popup) instead.
+fn maybe_close_popup() {
+    let should_close = POPUP.with(|p| match p.borrow().as_ref() {
+        Some(popup) => {
+            let location = NSEvent::mouseLocation();
+            !(rect_contains(popup.panel.frame(), location)
+                || rect_contains(popup.icon_frame_screen, location))
+        }
+        None => false,
+    });
+    if should_close {
+        close_popup();
+    }
+}
+
+define_class!(
+    // SAFETY: NSView has no subclassing requirements beyond what's overridden here, and
+    // HoverContentView doesn't implement Drop, so no `dealloc` override is needed.
+    #[unsafe(super(NSView))]
+    #[name = "BarProtoHoverContentView"]
+    pub struct HoverContentView;
+
+    impl HoverContentView {
+        // Fired by the per-icon tracking areas `render_windows` adds and removes every
+        // redraw — all owned by this view regardless of which icon's rect triggered them,
+        // so `hitTest` re-derives which one at the moment of the event rather than threading
+        // per-icon identity through NSTrackingArea's userInfo.
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, event: &NSEvent) {
+            self.icon_entered(event);
+        }
+
+        // Icons don't overlap, so at any moment at most one is "entered" — the pid being
+        // exited is whatever's in HOVERED_PID, not something re-derived from `hitTest` (the
+        // pointer is already outside the icon's rect by the time this fires, so hitTest
+        // wouldn't find it anyway).
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            if let Some(pid) = HOVERED_PID.with(|h| h.borrow_mut().take()) {
+                set_icon_highlighted(pid, false);
+            }
+            maybe_close_popup();
+        }
+    }
+);
+
+impl HoverContentView {
+    pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        unsafe { msg_send![super(this), init] }
+    }
+
+    fn icon_entered(&self, event: &NSEvent) {
+        let point = self.convertPoint_fromView(event.locationInWindow(), None);
+        let Some(view) = self.hitTest(point) else {
+            return;
+        };
+        let Some(button) = view.downcast_ref::<NSButton>() else {
+            return;
+        };
+        let pid = button.tag() as i32;
+
+        HOVERED_PID.with(|h| *h.borrow_mut() = Some(pid));
+        set_icon_highlighted(pid, true);
+        show_or_update_popup(pid, button);
+    }
+}
+
+define_class!(
+    // Exists purely to notice when the pointer leaves the popup — see `maybe_close_popup`.
+    #[unsafe(super(NSView))]
+    #[name = "BarProtoHoverPopupView"]
+    struct HoverPopupView;
+
+    impl HoverPopupView {
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            maybe_close_popup();
+        }
+    }
+);
+
+impl HoverPopupView {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+fn show_or_update_popup(pid: i32, button: &NSButton) {
+    let already_showing = POPUP.with(|p| p.borrow().as_ref().map(|popup| popup.pid) == Some(pid));
+    if already_showing {
+        return;
+    }
+    close_popup();
+
+    // Single-window (or, once pinned apps exist, zero-window) apps have nothing to choose
+    // between — a plain click on the icon already does the right thing.
+    let Some(app) = model::current_grouped().into_iter().find(|a| a.pid == pid) else {
+        return;
+    };
+    if app.windows.len() <= 1 {
+        return;
+    }
+
+    let Some(main_panel) = PANEL.with(|p| p.borrow().clone()) else {
+        return;
+    };
+    let mtm = MainThreadMarker::new().expect("must run on the main thread");
+    let icon_frame_screen = main_panel.convertRectToScreen(button.frame());
+
+    let row_count = app.windows.len();
+    let panel_frame = NSRect::new(
+        NSPoint::new(
+            icon_frame_screen.origin.x,
+            icon_frame_screen.origin.y + icon_frame_screen.size.height,
+        ),
+        NSSize::new(ROW_WIDTH, row_count as f64 * ROW_HEIGHT + ROW_PADDING * 2.0),
+    );
+
+    let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
+    let popup_panel: Retained<NSPanel> = NSPanel::initWithContentRect_styleMask_backing_defer(
+        NSPanel::alloc(mtm),
+        panel_frame,
+        style,
+        NSBackingStoreType::Buffered,
+        false,
+    );
+    popup_panel.setLevel(NSMainMenuWindowLevel);
+    popup_panel.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::Stationary
+            | NSWindowCollectionBehavior::IgnoresCycle
+            | NSWindowCollectionBehavior::FullScreenAuxiliary,
+    );
+    popup_panel.setHidesOnDeactivate(false);
+    unsafe { popup_panel.setReleasedWhenClosed(false) };
+
+    let popup_view = HoverPopupView::new(mtm);
+    popup_panel.setContentView(Some(&popup_view));
+
+    let target = BUTTON_TARGET.with(|t| t.borrow().clone());
+    for (i, window) in app.windows.iter().enumerate() {
+        let y = (row_count - 1 - i) as f64 * ROW_HEIGHT + ROW_PADDING;
+        let rect = NSRect::new(
+            NSPoint::new(ROW_PADDING, y),
+            NSSize::new(ROW_WIDTH - ROW_PADDING * 2.0, ROW_HEIGHT),
+        );
+        let row = NSButton::initWithFrame(NSButton::alloc(mtm), rect);
+        row.setBordered(false);
+        row.setAlignment(NSTextAlignment::Left);
+        row.setTitle(&NSString::from_str(&window.title));
+        // Raises this exact window, unlike the icon's own tag which holds a pid — see
+        // button_target.rs's `raiseWindow:`.
+        row.setTag(window.window_id as isize);
+        if let Some(target) = &target {
+            unsafe { row.setTarget(Some(target)) };
+            unsafe { row.setAction(Some(sel!(raiseWindow:))) };
+        }
+        popup_view.addSubview(&row);
+    }
+
+    let tracking_area = unsafe {
+        NSTrackingArea::initWithRect_options_owner_userInfo(
+            NSTrackingArea::alloc(),
+            popup_view.bounds(),
+            NSTrackingAreaOptions::MouseEnteredAndExited | NSTrackingAreaOptions::ActiveAlways,
+            Some(&popup_view),
+            None,
+        )
+    };
+    popup_view.addTrackingArea(&tracking_area);
+
+    popup_panel.orderFrontRegardless();
+
+    POPUP.with(|p| {
+        *p.borrow_mut() = Some(Popup {
+            pid,
+            panel: popup_panel,
+            icon_frame_screen,
+        })
+    });
+}

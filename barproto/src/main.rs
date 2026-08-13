@@ -1,5 +1,6 @@
 mod ax;
 mod button_target;
+mod hover_view;
 mod model;
 
 use std::cell::RefCell;
@@ -7,12 +8,12 @@ use std::ptr::NonNull;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::{sel, MainThreadMarker, MainThreadOnly};
+use objc2::{sel, AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDidChangeScreenParametersNotification,
-    NSBackingStoreType, NSButton, NSCellImagePosition, NSFont, NSImageScaling,
+    NSBackingStoreType, NSBezelStyle, NSButton, NSCellImagePosition, NSFont, NSImageScaling,
     NSMainMenuWindowLevel, NSPanel, NSRunningApplication, NSScreen, NSTextAlignment, NSTextField,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSTrackingArea, NSTrackingAreaOptions, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSDate, NSDateFormatter, NSDateFormatterStyle, NSNotification, NSNotificationCenter, NSPoint,
@@ -45,17 +46,25 @@ const MAX_DOTS: usize = 5;
 thread_local! {
     // Set once in `main`; read by `render_windows`, which must be a plain `fn()` (no
     // captures) to satisfy `model::start`'s signature — see that function's doc comment.
-    static PANEL: RefCell<Option<Retained<NSPanel>>> = const { RefCell::new(None) };
-    // One shared target for every button — see button_target.rs for why a single instance
-    // is enough (the window to raise is read from the sender's `tag`, not from any state
-    // held here).
-    static BUTTON_TARGET: RefCell<Option<Retained<ButtonTarget>>> = const { RefCell::new(None) };
+    // `pub(crate)` so hover_view.rs can convert an icon's frame to screen coordinates when
+    // positioning the hover popup.
+    pub(crate) static PANEL: RefCell<Option<Retained<NSPanel>>> = const { RefCell::new(None) };
+    // One shared target for every button and hover-menu item — see button_target.rs for why
+    // a single instance is enough (each click/selection reads its own context back from the
+    // sender, not from any state held here). `pub(crate)` so hover_view.rs can wire the same
+    // target onto the menu items it builds.
+    pub(crate) static BUTTON_TARGET: RefCell<Option<Retained<ButtonTarget>>> = const { RefCell::new(None) };
     // The window buttons `render_windows` tears down and rebuilds every cycle. Tracked
     // explicitly (rather than clearing every subview of the content view) so permanent
     // corner widgets like `CLOCK` survive redraws instead of being wiped along with them.
-    static BUTTONS: RefCell<Vec<Retained<NSButton>>> = RefCell::new(Vec::new());
+    // `pub(crate)` so hover_view.rs can find and un/highlight a specific icon by pid.
+    pub(crate) static BUTTONS: RefCell<Vec<Retained<NSButton>>> = RefCell::new(Vec::new());
     // The per-icon "how many windows" dot rows — same teardown/rebuild treatment as BUTTONS.
     static DOT_LABELS: RefCell<Vec<Retained<NSTextField>>> = RefCell::new(Vec::new());
+    // The per-icon hover tracking areas that trigger `HoverContentView::mouseEntered:` — same
+    // teardown/rebuild treatment as BUTTONS, since they're keyed to the icons' frames, which
+    // move whenever the model changes.
+    static TRACKING_AREAS: RefCell<Vec<Retained<NSTrackingArea>>> = RefCell::new(Vec::new());
     static CLOCK: RefCell<Option<Retained<NSTextField>>> = const { RefCell::new(None) };
 }
 
@@ -164,13 +173,21 @@ fn render_windows() {
                 label.removeFromSuperview();
             }
         });
+        TRACKING_AREAS.with(|t| {
+            for area in t.borrow_mut().drain(..) {
+                content_view.removeTrackingArea(&area);
+            }
+        });
 
         let button_width = if SHOW_TITLES { BUTTON_WIDTH } else { ICON_BUTTON_WIDTH };
         let icon_height = BAR_HEIGHT - BUTTON_MARGIN * 2.0 - DOT_ROW_HEIGHT;
 
+        let apps = model::current_grouped();
+
         let mut buttons = Vec::new();
         let mut dot_labels = Vec::new();
-        for (i, app) in model::current_grouped().iter().enumerate() {
+        let mut tracking_areas = Vec::new();
+        for (i, app) in apps.iter().enumerate() {
             let x = i as f64 * button_width;
             let rect = NSRect::new(
                 NSPoint::new(x + BUTTON_MARGIN, BUTTON_MARGIN + DOT_ROW_HEIGHT),
@@ -178,7 +195,15 @@ fn render_windows() {
             );
 
             let button = NSButton::initWithFrame(NSButton::alloc(mtm), rect);
-            button.setBordered(false);
+            // Bordered only while the mouse is over it would be the native
+            // `showsBorderOnlyWhileMouseInside` route, but that's this panel's own internal
+            // hover tracking, of uncertain reliability on a window that never becomes key —
+            // so instead `hover_view` drives `setBordered` directly off the same tracking
+            // areas already proven to work for the hover menu below. Restoring it here from
+            // `is_hovered` keeps the highlight from blinking off every time a poll rebuilds
+            // the buttons mid-hover.
+            button.setBezelStyle(NSBezelStyle::Toolbar);
+            button.setBordered(hover_view::is_hovered(app.pid));
             if SHOW_TITLES {
                 button.setTitle(&NSString::from_str(&truncate(&app.app_name, MAX_TITLE_CHARS)));
                 button.setImagePosition(NSCellImagePosition::ImageLeft);
@@ -193,17 +218,16 @@ fn render_windows() {
                 button.setImage(Some(&icon));
             }
 
-            // Hovering the icon shows every open window's title — no thumbnails, just plain
-            // text, so a native tooltip is the whole implementation (no custom popover/
-            // tracking-area machinery needed).
+            // Belt-and-suspenders with the hover menu below: a plain tooltip listing every
+            // window's title, in case the pointer lingers without triggering (or on a
+            // single-window icon, where the menu never appears at all).
             let titles: Vec<&str> = app.windows.iter().map(|w| w.title.as_str()).collect();
             button.setToolTip(Some(&NSString::from_str(&titles.join("\n"))));
 
-            // CGWindowID fits comfortably in NSInteger; `buttonClicked:` reads it back via
-            // `sender.tag()` to know which window to raise. With multiple windows grouped
-            // under one icon, this always raises the first — cycling/picking a specific one
-            // isn't implemented yet.
-            button.setTag(app.windows[0].window_id as isize);
+            // The tag holds the app's pid, not a specific CGWindowID — icons are grouped by
+            // app now, so both `buttonClicked:` (raise the first window) and the hover menu
+            // in hover_view.rs (list every window) need to resolve back to the whole group.
+            button.setTag(app.pid as isize);
             let target = BUTTON_TARGET.with(|t| t.borrow().clone());
             if let Some(target) = &target {
                 unsafe { button.setTarget(Some(target)) };
@@ -211,6 +235,24 @@ fn render_windows() {
             }
 
             content_view.addSubview(&button);
+
+            // Owned by `content_view` (a `HoverContentView`), not the button itself — see
+            // hover_view.rs for why: mouseEntered/mouseExited need a real subclass to
+            // override, and re-deriving which icon via `hitTest` at event time means one
+            // shared handler works for every icon without threading identity through here.
+            let tracking_area = unsafe {
+                NSTrackingArea::initWithRect_options_owner_userInfo(
+                    NSTrackingArea::alloc(),
+                    rect,
+                    NSTrackingAreaOptions::MouseEnteredAndExited
+                        | NSTrackingAreaOptions::ActiveAlways,
+                    Some(&content_view),
+                    None,
+                )
+            };
+            content_view.addTrackingArea(&tracking_area);
+            tracking_areas.push(tracking_area);
+
             buttons.push(button);
 
             let dot_rect = NSRect::new(
@@ -229,6 +271,12 @@ fn render_windows() {
         }
         BUTTONS.with(|b| *b.borrow_mut() = buttons);
         DOT_LABELS.with(|d| *d.borrow_mut() = dot_labels);
+        TRACKING_AREAS.with(|t| *t.borrow_mut() = tracking_areas);
+
+        // An app that quit mid-hover won't get a real mouseExited (its button and tracking
+        // area were just torn down above, not crossed by an actual pointer movement), so
+        // hover state needs to be reconciled against reality here rather than left to AppKit.
+        hover_view::reconcile(&apps);
 
         // `addSubview:` on a view already in the hierarchy just reorders it to the front
         // rather than adding a duplicate, so this keeps the clock above the window buttons
@@ -287,7 +335,11 @@ fn main() {
     // spike holds a strong reference beyond `panel` itself living on main()'s stack.
     unsafe { panel.setReleasedWhenClosed(false) };
 
-    let content_view = panel.contentView().expect("panel has no content view");
+    // A custom subclass, not the panel's default content view — it overrides
+    // `mouseEntered:` to drive the per-icon hover menu (see hover_view.rs).
+    let content_view = hover_view::HoverContentView::new(mtm);
+    panel.setContentView(Some(&content_view));
+
     let clock_field = NSTextField::labelWithString(&clock_text(), mtm);
     clock_field.setFont(Some(&NSFont::systemFontOfSize(CLOCK_FONT_SIZE)));
     clock_field.setAlignment(NSTextAlignment::Right);
