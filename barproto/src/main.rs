@@ -33,6 +33,14 @@ const BUTTON_MARGIN: f64 = 2.0;
 const MAX_TITLE_CHARS: usize = 24;
 const CLOCK_WIDTH: f64 = 70.0;
 const CLOCK_FONT_SIZE: f64 = 15.0;
+// Strip reserved at the bottom of each icon button for the "how many windows" dot row —
+// carved out of BAR_HEIGHT rather than added on top of it, so the bar's overall height is
+// unaffected.
+const DOT_ROW_HEIGHT: f64 = 12.0;
+const DOT_FONT_SIZE: f64 = 9.0;
+// Beyond this many windows the row would start crowding a 44px-wide button; further windows
+// are still switchable via the hover tooltip, just not individually represented by a dot.
+const MAX_DOTS: usize = 5;
 
 thread_local! {
     // Set once in `main`; read by `render_windows`, which must be a plain `fn()` (no
@@ -46,7 +54,18 @@ thread_local! {
     // explicitly (rather than clearing every subview of the content view) so permanent
     // corner widgets like `CLOCK` survive redraws instead of being wiped along with them.
     static BUTTONS: RefCell<Vec<Retained<NSButton>>> = RefCell::new(Vec::new());
+    // The per-icon "how many windows" dot rows — same teardown/rebuild treatment as BUTTONS.
+    static DOT_LABELS: RefCell<Vec<Retained<NSTextField>>> = RefCell::new(Vec::new());
     static CLOCK: RefCell<Option<Retained<NSTextField>>> = const { RefCell::new(None) };
+}
+
+// Empty string for zero windows — the gap this leaves is what will let a future pinned-app
+// icon (no windows open) read as visually distinct from one that's actually running.
+fn dots_text(window_count: usize) -> String {
+    if window_count == 0 {
+        return String::new();
+    }
+    vec!["•"; window_count.min(MAX_DOTS)].join(" ")
 }
 
 fn clock_text() -> Retained<NSString> {
@@ -140,37 +159,51 @@ fn render_windows() {
                 button.removeFromSuperview();
             }
         });
+        DOT_LABELS.with(|d| {
+            for label in d.borrow_mut().drain(..) {
+                label.removeFromSuperview();
+            }
+        });
 
         let button_width = if SHOW_TITLES { BUTTON_WIDTH } else { ICON_BUTTON_WIDTH };
+        let icon_height = BAR_HEIGHT - BUTTON_MARGIN * 2.0 - DOT_ROW_HEIGHT;
 
         let mut buttons = Vec::new();
-        for (i, window) in model::current().iter().enumerate() {
+        let mut dot_labels = Vec::new();
+        for (i, app) in model::current_grouped().iter().enumerate() {
             let x = i as f64 * button_width;
             let rect = NSRect::new(
-                NSPoint::new(x + BUTTON_MARGIN, BUTTON_MARGIN),
-                NSSize::new(button_width - BUTTON_MARGIN * 2.0, BAR_HEIGHT - BUTTON_MARGIN * 2.0),
+                NSPoint::new(x + BUTTON_MARGIN, BUTTON_MARGIN + DOT_ROW_HEIGHT),
+                NSSize::new(button_width - BUTTON_MARGIN * 2.0, icon_height),
             );
 
             let button = NSButton::initWithFrame(NSButton::alloc(mtm), rect);
             button.setBordered(false);
             if SHOW_TITLES {
-                button.setTitle(&NSString::from_str(&truncate(&window.title, MAX_TITLE_CHARS)));
+                button.setTitle(&NSString::from_str(&truncate(&app.app_name, MAX_TITLE_CHARS)));
                 button.setImagePosition(NSCellImagePosition::ImageLeft);
             } else {
                 button.setImagePosition(NSCellImagePosition::ImageOnly);
             }
             button.setImageScaling(NSImageScaling::ScaleProportionallyDown);
-            if let Some(icon) = NSRunningApplication::runningApplicationWithProcessIdentifier(
-                window.pid,
-            )
-            .and_then(|app| app.icon())
+            if let Some(icon) =
+                NSRunningApplication::runningApplicationWithProcessIdentifier(app.pid)
+                    .and_then(|running| running.icon())
             {
                 button.setImage(Some(&icon));
             }
 
+            // Hovering the icon shows every open window's title — no thumbnails, just plain
+            // text, so a native tooltip is the whole implementation (no custom popover/
+            // tracking-area machinery needed).
+            let titles: Vec<&str> = app.windows.iter().map(|w| w.title.as_str()).collect();
+            button.setToolTip(Some(&NSString::from_str(&titles.join("\n"))));
+
             // CGWindowID fits comfortably in NSInteger; `buttonClicked:` reads it back via
-            // `sender.tag()` to know which window to raise.
-            button.setTag(window.window_id as isize);
+            // `sender.tag()` to know which window to raise. With multiple windows grouped
+            // under one icon, this always raises the first — cycling/picking a specific one
+            // isn't implemented yet.
+            button.setTag(app.windows[0].window_id as isize);
             let target = BUTTON_TARGET.with(|t| t.borrow().clone());
             if let Some(target) = &target {
                 unsafe { button.setTarget(Some(target)) };
@@ -179,8 +212,23 @@ fn render_windows() {
 
             content_view.addSubview(&button);
             buttons.push(button);
+
+            let dot_rect = NSRect::new(
+                NSPoint::new(x + BUTTON_MARGIN, BUTTON_MARGIN),
+                NSSize::new(button_width - BUTTON_MARGIN * 2.0, DOT_ROW_HEIGHT),
+            );
+            let dot_label = NSTextField::labelWithString(
+                &NSString::from_str(&dots_text(app.windows.len())),
+                mtm,
+            );
+            dot_label.setFont(Some(&NSFont::systemFontOfSize(DOT_FONT_SIZE)));
+            dot_label.setAlignment(NSTextAlignment::Center);
+            dot_label.setFrame(dot_rect);
+            content_view.addSubview(&dot_label);
+            dot_labels.push(dot_label);
         }
         BUTTONS.with(|b| *b.borrow_mut() = buttons);
+        DOT_LABELS.with(|d| *d.borrow_mut() = dot_labels);
 
         // `addSubview:` on a view already in the hierarchy just reorders it to the front
         // rather than adding a duplicate, so this keeps the clock above the window buttons

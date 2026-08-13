@@ -52,6 +52,30 @@ pub fn current() -> Vec<WindowInfo> {
     CURRENT.with(|c| c.borrow().clone())
 }
 
+/// One taskbar icon's worth of windows, all belonging to the same running app (`pid`).
+/// `windows` keeps whatever order `current()` had them in — already stable across polls
+/// thanks to `reconcile`, so grouping doesn't need its own ordering logic on top.
+pub struct AppWindows {
+    pub pid: i32,
+    pub app_name: String,
+    pub windows: Vec<WindowInfo>,
+}
+
+pub fn current_grouped() -> Vec<AppWindows> {
+    let mut groups: Vec<AppWindows> = Vec::new();
+    for window in current() {
+        match groups.iter_mut().find(|g| g.pid == window.pid) {
+            Some(group) => group.windows.push(window),
+            None => groups.push(AppWindows {
+                pid: window.pid,
+                app_name: window.app_name.clone(),
+                windows: vec![window],
+            }),
+        }
+    }
+    groups
+}
+
 /// Starts the reconciliation poll on a dedicated serial queue and keeps it running for the
 /// process lifetime, and wires up AXObserver-triggered early refreshes alongside it.
 /// `on_update` is called on the main thread after each cycle publishes a fresh model — a
