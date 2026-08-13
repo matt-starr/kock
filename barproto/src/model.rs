@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::time::Duration;
@@ -107,7 +107,10 @@ fn run_cycle(ax_queue: DispatchRetained<DispatchQueue>) {
     ax_queue.exec_async(move || {
         let windows = poll_once();
         DispatchQueue::main().exec_async(move || {
-            CURRENT.with(|c| *c.borrow_mut() = windows);
+            CURRENT.with(|c| {
+                let mut c = c.borrow_mut();
+                *c = reconcile(&c, windows);
+            });
             SCHEDULER.with(|s| {
                 if let Some((_, on_update)) = s.borrow().as_ref() {
                     on_update();
@@ -115,6 +118,33 @@ fn run_cycle(ax_queue: DispatchRetained<DispatchQueue>) {
             });
         });
     });
+}
+
+// AX's `kAXWindowsAttribute` array isn't documented to return windows in any stable order —
+// some apps (Electron ones exposing windows via `AXManualAccessibility` in particular) reorder
+// it by recency/focus between polls. Rendering positions buttons by index, so a bare replace
+// here reads as icons visually swapping every ~POLL_INTERVAL. Keeping each window's position
+// from the previous snapshot as long as it still exists, and only appending genuinely new
+// windows at the end, makes the button order stable across polls that don't actually add or
+// close anything.
+fn reconcile(previous: &[WindowInfo], fresh: Vec<WindowInfo>) -> Vec<WindowInfo> {
+    let fresh_by_id: HashMap<u32, &WindowInfo> =
+        fresh.iter().map(|w| (w.window_id, w)).collect();
+    let mut seen = HashSet::with_capacity(fresh.len());
+    let mut result = Vec::with_capacity(fresh.len());
+
+    for prev in previous {
+        if let Some(&w) = fresh_by_id.get(&prev.window_id) {
+            result.push(w.clone());
+            seen.insert(prev.window_id);
+        }
+    }
+    for w in &fresh {
+        if seen.insert(w.window_id) {
+            result.push(w.clone());
+        }
+    }
+    result
 }
 
 fn schedule_cycle(ax_queue: DispatchRetained<DispatchQueue>) {
