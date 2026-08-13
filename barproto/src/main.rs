@@ -2,6 +2,8 @@ mod ax;
 mod button_target;
 mod hover_view;
 mod model;
+mod pins;
+mod taskbar;
 
 use std::cell::RefCell;
 use std::ptr::NonNull;
@@ -12,8 +14,9 @@ use objc2::{sel, AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDidChangeScreenParametersNotification,
     NSBackingStoreType, NSBezelStyle, NSButton, NSCellImagePosition, NSFont, NSImageScaling,
-    NSMainMenuWindowLevel, NSPanel, NSRunningApplication, NSScreen, NSTextAlignment, NSTextField,
-    NSTrackingArea, NSTrackingAreaOptions, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSMainMenuWindowLevel, NSMenu, NSMenuItem, NSPanel, NSScreen, NSTextAlignment, NSTextField,
+    NSTrackingArea, NSTrackingAreaOptions, NSUserInterfaceItemIdentification,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSDate, NSDateFormatter, NSDateFormatterStyle, NSNotification, NSNotificationCenter, NSPoint,
@@ -154,7 +157,7 @@ fn update_clock() {
     });
 }
 
-fn render_windows() {
+pub(crate) fn render_windows() {
     update_clock();
     PANEL.with(|p| {
         let Some(panel) = p.borrow().clone() else {
@@ -182,12 +185,12 @@ fn render_windows() {
         let button_width = if SHOW_TITLES { BUTTON_WIDTH } else { ICON_BUTTON_WIDTH };
         let icon_height = BAR_HEIGHT - BUTTON_MARGIN * 2.0 - DOT_ROW_HEIGHT;
 
-        let apps = model::current_grouped();
+        let slots = taskbar::slots();
 
         let mut buttons = Vec::new();
         let mut dot_labels = Vec::new();
         let mut tracking_areas = Vec::new();
-        for (i, app) in apps.iter().enumerate() {
+        for (i, slot) in slots.iter().enumerate() {
             let x = i as f64 * button_width;
             let rect = NSRect::new(
                 NSPoint::new(x + BUTTON_MARGIN, BUTTON_MARGIN + DOT_ROW_HEIGHT),
@@ -203,36 +206,47 @@ fn render_windows() {
             // `is_hovered` keeps the highlight from blinking off every time a poll rebuilds
             // the buttons mid-hover.
             button.setBezelStyle(NSBezelStyle::Toolbar);
-            button.setBordered(hover_view::is_hovered(app.pid));
+            button.setBordered(hover_view::is_hovered(&slot.bundle_id));
             if SHOW_TITLES {
-                button.setTitle(&NSString::from_str(&truncate(&app.app_name, MAX_TITLE_CHARS)));
+                button.setTitle(&NSString::from_str(&truncate(&slot.app_name, MAX_TITLE_CHARS)));
                 button.setImagePosition(NSCellImagePosition::ImageLeft);
             } else {
                 button.setImagePosition(NSCellImagePosition::ImageOnly);
             }
             button.setImageScaling(NSImageScaling::ScaleProportionallyDown);
-            if let Some(icon) =
-                NSRunningApplication::runningApplicationWithProcessIdentifier(app.pid)
-                    .and_then(|running| running.icon())
-            {
+            if let Some(icon) = taskbar::icon_for(slot) {
                 button.setImage(Some(&icon));
             }
 
             // Belt-and-suspenders with the hover menu below: a plain tooltip listing every
             // window's title, in case the pointer lingers without triggering (or on a
             // single-window icon, where the menu never appears at all).
-            let titles: Vec<&str> = app.windows.iter().map(|w| w.title.as_str()).collect();
+            let titles: Vec<&str> = slot.windows.iter().map(|w| w.title.as_str()).collect();
             button.setToolTip(Some(&NSString::from_str(&titles.join("\n"))));
 
-            // The tag holds the app's pid, not a specific CGWindowID — icons are grouped by
-            // app now, so both `buttonClicked:` (raise the first window) and the hover menu
-            // in hover_view.rs (list every window) need to resolve back to the whole group.
-            button.setTag(app.pid as isize);
+            // The bundle id, not a pid or CGWindowID — icons are grouped by app now (and a
+            // pinned app might not even be running, so it might not have a pid at all), so
+            // `buttonClicked:` and the hover menu in hover_view.rs both need a key that
+            // survives across relaunches to resolve back to the right slot.
+            button.setIdentifier(Some(&NSString::from_str(&slot.bundle_id)));
             let target = BUTTON_TARGET.with(|t| t.borrow().clone());
             if let Some(target) = &target {
                 unsafe { button.setTarget(Some(target)) };
                 unsafe { button.setAction(Some(sel!(buttonClicked:))) };
             }
+
+            let menu = NSMenu::new(mtm);
+            let pin_item = NSMenuItem::new(mtm);
+            pin_item.setTitle(&NSString::from_str(if slot.pinned { "Unpin" } else { "Pin" }));
+            unsafe {
+                pin_item.setRepresentedObject(Some(&NSString::from_str(&slot.bundle_id)));
+                pin_item.setAction(Some(sel!(togglePin:)));
+            }
+            if let Some(target) = &target {
+                unsafe { pin_item.setTarget(Some(target)) };
+            }
+            menu.addItem(&pin_item);
+            unsafe { button.setMenu(Some(&menu)) };
 
             content_view.addSubview(&button);
 
@@ -260,7 +274,7 @@ fn render_windows() {
                 NSSize::new(button_width - BUTTON_MARGIN * 2.0, DOT_ROW_HEIGHT),
             );
             let dot_label = NSTextField::labelWithString(
-                &NSString::from_str(&dots_text(app.windows.len())),
+                &NSString::from_str(&dots_text(slot.windows.len())),
                 mtm,
             );
             dot_label.setFont(Some(&NSFont::systemFontOfSize(DOT_FONT_SIZE)));
@@ -273,10 +287,12 @@ fn render_windows() {
         DOT_LABELS.with(|d| *d.borrow_mut() = dot_labels);
         TRACKING_AREAS.with(|t| *t.borrow_mut() = tracking_areas);
 
-        // An app that quit mid-hover won't get a real mouseExited (its button and tracking
-        // area were just torn down above, not crossed by an actual pointer movement), so
-        // hover state needs to be reconciled against reality here rather than left to AppKit.
-        hover_view::reconcile(&apps);
+        // An app that quit (or got unpinned) mid-hover won't get a real mouseExited (its
+        // button and tracking area were just torn down above, not crossed by an actual
+        // pointer movement), so hover state needs to be reconciled against reality here
+        // rather than left to AppKit.
+        let bundle_ids: Vec<String> = slots.iter().map(|s| s.bundle_id.clone()).collect();
+        hover_view::reconcile(&bundle_ids);
 
         // `addSubview:` on a view already in the hierarchy just reorders it to the front
         // rather than adding a duplicate, so this keeps the clock above the window buttons

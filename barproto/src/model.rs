@@ -32,6 +32,7 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 pub struct WindowInfo {
     pub window_id: u32,
     pub pid: i32,
+    pub bundle_id: String,
     pub app_name: String,
     pub title: String,
     pub subrole: String,
@@ -57,6 +58,7 @@ pub fn current() -> Vec<WindowInfo> {
 /// thanks to `reconcile`, so grouping doesn't need its own ordering logic on top.
 pub struct AppWindows {
     pub pid: i32,
+    pub bundle_id: String,
     pub app_name: String,
     pub windows: Vec<WindowInfo>,
 }
@@ -68,6 +70,7 @@ pub fn current_grouped() -> Vec<AppWindows> {
             Some(group) => group.windows.push(window),
             None => groups.push(AppWindows {
                 pid: window.pid,
+                bundle_id: window.bundle_id.clone(),
                 app_name: window.app_name.clone(),
                 windows: vec![window],
             }),
@@ -328,6 +331,9 @@ fn poll_once() -> Vec<WindowInfo> {
         }
         let pid = app.processIdentifier();
         let app_name = app.localizedName().map(|s| s.to_string()).unwrap_or_default();
+        // The pin list persists across relaunches by bundle id, not pid — a pid is only ever
+        // valid for the process's current lifetime.
+        let bundle_id = app.bundleIdentifier().map(|s| s.to_string()).unwrap_or_default();
 
         for window in ax::windows_for_pid(pid) {
             if let Some(window_id) = ax::window_id(window) {
@@ -336,6 +342,7 @@ fn poll_once() -> Vec<WindowInfo> {
                     windows.push(WindowInfo {
                         window_id,
                         pid,
+                        bundle_id: bundle_id.clone(),
                         app_name: app_name.clone(),
                         title: ax::title(window).unwrap_or_default(),
                         subrole: subrole.expect("is_real_window guarantees Some"),

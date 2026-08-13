@@ -4,27 +4,28 @@ use objc2::rc::Retained;
 use objc2::{define_class, msg_send, sel, AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSBackingStoreType, NSButton, NSEvent, NSMainMenuWindowLevel, NSPanel, NSTextAlignment,
-    NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSTrackingArea, NSTrackingAreaOptions, NSUserInterfaceItemIdentification, NSView,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
-use crate::model::AppWindows;
-use crate::{model, BUTTONS, BUTTON_TARGET, PANEL};
+use crate::{taskbar, BUTTONS, BUTTON_TARGET, PANEL};
 
 const ROW_HEIGHT: f64 = 22.0;
 const ROW_WIDTH: f64 = 220.0;
 const ROW_PADDING: f64 = 4.0;
 
 struct Popup {
-    pid: i32,
+    bundle_id: String,
     panel: Retained<NSPanel>,
-    // Captured once at popup-creation time — used by `maybe_close` to tell "still hovering
-    // the icon that opened this" apart from "moved on entirely", without re-deriving it.
+    // Captured once at popup-creation time — used by `maybe_close_popup` to tell "still
+    // hovering the icon that opened this" apart from "moved on entirely", without
+    // re-deriving it.
     icon_frame_screen: NSRect,
 }
 
 thread_local! {
-    static HOVERED_PID: RefCell<Option<i32>> = const { RefCell::new(None) };
+    static HOVERED_ID: RefCell<Option<String>> = const { RefCell::new(None) };
     static POPUP: RefCell<Option<Popup>> = const { RefCell::new(None) };
 }
 
@@ -35,28 +36,32 @@ fn rect_contains(rect: NSRect, point: NSPoint) -> bool {
         && point.y <= rect.origin.y + rect.size.height
 }
 
-pub fn is_hovered(pid: i32) -> bool {
-    HOVERED_PID.with(|h| *h.borrow() == Some(pid))
+pub fn is_hovered(bundle_id: &str) -> bool {
+    HOVERED_ID.with(|h| h.borrow().as_deref() == Some(bundle_id))
 }
 
-/// Called after every `render_windows` rebuild. An app that quits mid-hover tears down its
-/// button and tracking area without the pointer ever actually crossing out of them, so
-/// AppKit never sends a real `mouseExited:` — this is what catches that case instead.
-pub fn reconcile(apps: &[AppWindows]) {
-    let stale = HOVERED_PID.with(|h| match *h.borrow() {
-        Some(pid) => !apps.iter().any(|a| a.pid == pid),
+/// Called after every `render_windows` rebuild. An app that quits (or gets unpinned) mid-hover
+/// tears down its button and tracking area without the pointer ever actually crossing out of
+/// them, so AppKit never sends a real `mouseExited:` — this is what catches that case instead.
+pub fn reconcile(valid_bundle_ids: &[String]) {
+    let stale = HOVERED_ID.with(|h| match h.borrow().as_deref() {
+        Some(id) => !valid_bundle_ids.iter().any(|valid| valid == id),
         None => false,
     });
     if stale {
-        HOVERED_PID.with(|h| *h.borrow_mut() = None);
+        HOVERED_ID.with(|h| *h.borrow_mut() = None);
         close_popup();
     }
 }
 
-fn set_icon_highlighted(pid: i32, highlighted: bool) {
+fn button_identifier(button: &NSButton) -> Option<String> {
+    button.identifier().map(|s| s.to_string())
+}
+
+fn set_icon_highlighted(bundle_id: &str, highlighted: bool) {
     BUTTONS.with(|b| {
         for button in b.borrow().iter() {
-            if button.tag() as i32 == pid {
+            if button_identifier(button).as_deref() == Some(bundle_id) {
                 button.setBordered(highlighted);
             }
         }
@@ -105,14 +110,14 @@ define_class!(
             self.icon_entered(event);
         }
 
-        // Icons don't overlap, so at any moment at most one is "entered" — the pid being
-        // exited is whatever's in HOVERED_PID, not something re-derived from `hitTest` (the
+        // Icons don't overlap, so at any moment at most one is "entered" — the id being
+        // exited is whatever's in HOVERED_ID, not something re-derived from `hitTest` (the
         // pointer is already outside the icon's rect by the time this fires, so hitTest
         // wouldn't find it anyway).
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
-            if let Some(pid) = HOVERED_PID.with(|h| h.borrow_mut().take()) {
-                set_icon_highlighted(pid, false);
+            if let Some(bundle_id) = HOVERED_ID.with(|h| h.borrow_mut().take()) {
+                set_icon_highlighted(&bundle_id, false);
             }
             maybe_close_popup();
         }
@@ -133,11 +138,13 @@ impl HoverContentView {
         let Some(button) = view.downcast_ref::<NSButton>() else {
             return;
         };
-        let pid = button.tag() as i32;
+        let Some(bundle_id) = button_identifier(button) else {
+            return;
+        };
 
-        HOVERED_PID.with(|h| *h.borrow_mut() = Some(pid));
-        set_icon_highlighted(pid, true);
-        show_or_update_popup(pid, button);
+        HOVERED_ID.with(|h| *h.borrow_mut() = Some(bundle_id.clone()));
+        set_icon_highlighted(&bundle_id, true);
+        show_or_update_popup(&bundle_id, button);
     }
 }
 
@@ -162,19 +169,20 @@ impl HoverPopupView {
     }
 }
 
-fn show_or_update_popup(pid: i32, button: &NSButton) {
-    let already_showing = POPUP.with(|p| p.borrow().as_ref().map(|popup| popup.pid) == Some(pid));
+fn show_or_update_popup(bundle_id: &str, button: &NSButton) {
+    let already_showing =
+        POPUP.with(|p| p.borrow().as_ref().map(|popup| popup.bundle_id.as_str()) == Some(bundle_id));
     if already_showing {
         return;
     }
     close_popup();
 
-    // Single-window (or, once pinned apps exist, zero-window) apps have nothing to choose
-    // between — a plain click on the icon already does the right thing.
-    let Some(app) = model::current_grouped().into_iter().find(|a| a.pid == pid) else {
+    // Single-window (or zero-window, for a pinned app that isn't running) apps have nothing
+    // to choose between — a plain click on the icon already does the right thing.
+    let Some(slot) = taskbar::slots().into_iter().find(|s| s.bundle_id == bundle_id) else {
         return;
     };
-    if app.windows.len() <= 1 {
+    if slot.windows.len() <= 1 {
         return;
     }
 
@@ -184,7 +192,7 @@ fn show_or_update_popup(pid: i32, button: &NSButton) {
     let mtm = MainThreadMarker::new().expect("must run on the main thread");
     let icon_frame_screen = main_panel.convertRectToScreen(button.frame());
 
-    let row_count = app.windows.len();
+    let row_count = slot.windows.len();
     let panel_frame = NSRect::new(
         NSPoint::new(
             icon_frame_screen.origin.x,
@@ -215,7 +223,7 @@ fn show_or_update_popup(pid: i32, button: &NSButton) {
     popup_panel.setContentView(Some(&popup_view));
 
     let target = BUTTON_TARGET.with(|t| t.borrow().clone());
-    for (i, window) in app.windows.iter().enumerate() {
+    for (i, window) in slot.windows.iter().enumerate() {
         let y = (row_count - 1 - i) as f64 * ROW_HEIGHT + ROW_PADDING;
         let rect = NSRect::new(
             NSPoint::new(ROW_PADDING, y),
@@ -225,8 +233,8 @@ fn show_or_update_popup(pid: i32, button: &NSButton) {
         row.setBordered(false);
         row.setAlignment(NSTextAlignment::Left);
         row.setTitle(&NSString::from_str(&window.title));
-        // Raises this exact window, unlike the icon's own tag which holds a pid — see
-        // button_target.rs's `raiseWindow:`.
+        // Raises this exact window, unlike the icon's own identifier which holds a bundle id
+        // — see button_target.rs's `raiseWindow:`.
         row.setTag(window.window_id as isize);
         if let Some(target) = &target {
             unsafe { row.setTarget(Some(target)) };
@@ -250,7 +258,7 @@ fn show_or_update_popup(pid: i32, button: &NSButton) {
 
     POPUP.with(|p| {
         *p.borrow_mut() = Some(Popup {
-            pid,
+            bundle_id: bundle_id.to_string(),
             panel: popup_panel,
             icon_frame_screen,
         })

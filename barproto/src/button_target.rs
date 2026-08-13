@@ -1,7 +1,7 @@
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, AnyThread};
-use objc2_app_kit::NSButton;
-use objc2_foundation::NSObject;
+use objc2_app_kit::{NSButton, NSMenuItem, NSUserInterfaceItemIdentification};
+use objc2_foundation::{NSObject, NSString};
 
 define_class!(
     // SAFETY: NSObject has no subclassing requirements, and ButtonTarget doesn't implement
@@ -18,30 +18,51 @@ define_class!(
         // click reads its own context back from the sender rather than from any state held
         // here.
         //
-        // The icon's tag holds the app's pid (icons are grouped by app, not by window — see
-        // model::current_grouped), so a plain click always raises that app's first window;
-        // there's no way yet to click straight to a *specific* one when there's more than
-        // one — that's what `raiseWindow:` (via the hover menu) is for.
+        // The icon's identifier holds the app's bundle id (icons are grouped by app, and a
+        // pinned app might not even be running — a pid wouldn't survive that or a relaunch),
+        // so a plain click raises that app's first window if it has one, or launches it if
+        // not. There's no way yet to click straight to a *specific* window when there's more
+        // than one open — that's what `raiseWindow:` (via the hover menu) is for.
         #[unsafe(method(buttonClicked:))]
         fn button_clicked(&self, sender: &NSButton) {
-            let pid = sender.tag() as i32;
-            if let Some(window) = crate::model::current_grouped()
-                .into_iter()
-                .find(|app| app.pid == pid)
-                .and_then(|app| app.windows.into_iter().next())
-            {
-                crate::model::raise(window.window_id);
+            let Some(bundle_id) = sender.identifier() else {
+                return;
+            };
+            let bundle_id = bundle_id.to_string();
+            match crate::taskbar::slots().into_iter().find(|s| s.bundle_id == bundle_id) {
+                Some(slot) if !slot.windows.is_empty() => {
+                    crate::model::raise(slot.windows[0].window_id);
+                }
+                _ => crate::taskbar::launch(&bundle_id),
             }
         }
 
         // Wired up per-row on the hover popup (see hover_view.rs) — the tag there is a
-        // specific CGWindowID, not a pid, since each row picks one exact window. Closing the
-        // popup here (rather than leaving it to the next mouseExited) is what makes clicking
-        // a row feel immediate instead of leaving a now-irrelevant popup hanging open.
+        // specific CGWindowID, not a bundle id, since each row picks one exact window.
+        // Closing the popup here (rather than leaving it to the next mouseExited) is what
+        // makes clicking a row feel immediate instead of leaving a now-irrelevant popup
+        // hanging open.
         #[unsafe(method(raiseWindow:))]
         fn raise_window(&self, sender: &NSButton) {
             crate::model::raise(sender.tag() as u32);
             crate::hover_view::close_popup();
+        }
+
+        // Wired up on each icon's right-click menu (see main.rs's render_windows) — the
+        // bundle id travels via `representedObject` rather than `tag`/`identifier` since
+        // those belong to the icon button, not this menu item. Re-rendering immediately
+        // rather than waiting for the next poll is what makes the pin state change feel like
+        // it actually did something.
+        #[unsafe(method(togglePin:))]
+        fn toggle_pin(&self, sender: &NSMenuItem) {
+            let Some(bundle_id) = sender.representedObject() else {
+                return;
+            };
+            let Some(bundle_id) = bundle_id.downcast_ref::<NSString>() else {
+                return;
+            };
+            crate::pins::toggle(&bundle_id.to_string());
+            crate::render_windows();
         }
     }
 );
