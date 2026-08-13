@@ -15,8 +15,14 @@ use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle, NSPoint, N
 
 use button_target::ButtonTarget;
 
+// Easiest-possible config knob: flip and rebuild to bring titles back. Defaults off per
+// request — a real runtime toggle needs a trigger mechanism (global hotkey or a bar button)
+// that doesn't exist yet.
+const SHOW_TITLES: bool = false;
+
 const BAR_HEIGHT: f64 = 44.0;
 const BUTTON_WIDTH: f64 = 180.0;
+const ICON_BUTTON_WIDTH: f64 = 44.0;
 const BUTTON_MARGIN: f64 = 2.0;
 const MAX_TITLE_CHARS: usize = 24;
 const CLOCK_WIDTH: f64 = 70.0;
@@ -68,18 +74,24 @@ fn render_windows() {
             }
         });
 
+        let button_width = if SHOW_TITLES { BUTTON_WIDTH } else { ICON_BUTTON_WIDTH };
+
         let mut buttons = Vec::new();
         for (i, window) in model::current().iter().enumerate() {
-            let x = i as f64 * BUTTON_WIDTH;
+            let x = i as f64 * button_width;
             let rect = NSRect::new(
                 NSPoint::new(x + BUTTON_MARGIN, BUTTON_MARGIN),
-                NSSize::new(BUTTON_WIDTH - BUTTON_MARGIN * 2.0, BAR_HEIGHT - BUTTON_MARGIN * 2.0),
+                NSSize::new(button_width - BUTTON_MARGIN * 2.0, BAR_HEIGHT - BUTTON_MARGIN * 2.0),
             );
 
             let button = NSButton::initWithFrame(NSButton::alloc(mtm), rect);
             button.setBordered(false);
-            button.setTitle(&NSString::from_str(&truncate(&window.title, MAX_TITLE_CHARS)));
-            button.setImagePosition(NSCellImagePosition::ImageLeft);
+            if SHOW_TITLES {
+                button.setTitle(&NSString::from_str(&truncate(&window.title, MAX_TITLE_CHARS)));
+                button.setImagePosition(NSCellImagePosition::ImageLeft);
+            } else {
+                button.setImagePosition(NSCellImagePosition::ImageOnly);
+            }
             button.setImageScaling(NSImageScaling::ScaleProportionallyDown);
             if let Some(icon) = NSRunningApplication::runningApplicationWithProcessIdentifier(
                 window.pid,
