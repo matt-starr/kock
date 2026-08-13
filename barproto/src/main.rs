@@ -3,15 +3,21 @@ mod button_target;
 mod model;
 
 use std::cell::RefCell;
+use std::ptr::NonNull;
 
+use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::{sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSButton, NSCellImagePosition,
-    NSFont, NSImageScaling, NSMainMenuWindowLevel, NSPanel, NSRunningApplication, NSScreen,
-    NSTextAlignment, NSTextField, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDidChangeScreenParametersNotification,
+    NSBackingStoreType, NSButton, NSCellImagePosition, NSFont, NSImageScaling,
+    NSMainMenuWindowLevel, NSPanel, NSRunningApplication, NSScreen, NSTextAlignment, NSTextField,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    NSDate, NSDateFormatter, NSDateFormatterStyle, NSNotification, NSNotificationCenter, NSPoint,
+    NSRect, NSSize, NSString,
+};
 
 use button_target::ButtonTarget;
 
@@ -49,6 +55,67 @@ fn clock_text() -> Retained<NSString> {
         NSDateFormatterStyle::NoStyle,
         NSDateFormatterStyle::ShortStyle,
     )
+}
+
+fn bar_frame(mtm: MainThreadMarker) -> NSRect {
+    // Deliberately not `NSScreen::mainScreen` — that's documented as "the screen containing
+    // the window with keyboard focus", and this panel never takes focus, so it tracked
+    // whichever *other* app/display the user was actively using instead of staying put.
+    // `screens()[0]` is guaranteed by Apple's docs to always be the display with the menu
+    // bar — i.e. the actual primary display from System Settings > Displays — regardless of
+    // where the user's attention currently is.
+    let screen = NSScreen::screens(mtm)
+        .iter()
+        .next()
+        .expect("no screens");
+    let screen_frame = screen.frame();
+    NSRect::new(
+        NSPoint::new(screen_frame.origin.x, screen_frame.origin.y),
+        NSSize::new(screen_frame.size.width, BAR_HEIGHT),
+    )
+}
+
+// Re-applies the current main screen's frame to the panel and clock. Called once at startup
+// and again on every `NSApplicationDidChangeScreenParametersNotification` — without this, the
+// panel keeps whatever size/position it had at launch, so connecting/disconnecting a monitor
+// (or just switching which display is "main") leaves it sized for a screen that's no longer
+// the one it's sitting on.
+fn relayout() {
+    let mtm = MainThreadMarker::new().expect("must run on the main thread");
+    let frame = bar_frame(mtm);
+
+    PANEL.with(|p| {
+        if let Some(panel) = p.borrow().as_ref() {
+            panel.setFrame_display(frame, true);
+        }
+    });
+    CLOCK.with(|c| {
+        if let Some(field) = c.borrow().as_ref() {
+            let height = field.frame().size.height;
+            field.setFrameOrigin(NSPoint::new(
+                frame.size.width - CLOCK_WIDTH - BUTTON_MARGIN,
+                (BAR_HEIGHT - height) / 2.0,
+            ));
+        }
+    });
+}
+
+fn subscribe_screen_notifications() {
+    let center = NSNotificationCenter::defaultCenter();
+    let block = RcBlock::new(move |_note: NonNull<NSNotification>| {
+        relayout();
+    });
+    let _ = unsafe {
+        center.addObserverForName_object_queue_usingBlock(
+            Some(NSApplicationDidChangeScreenParametersNotification),
+            None,
+            None,
+            &block,
+        )
+    };
+    // Leaked deliberately, same as the workspace launch/terminate observers in model.rs:
+    // barproto runs for the process lifetime and never tears this down.
+    std::mem::forget(block);
 }
 
 fn update_clock() {
@@ -145,13 +212,7 @@ fn main() {
     // Matches the eventual LSUIElement=true bundle setting: no Dock icon, no menu bar.
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 
-    let screen = NSScreen::mainScreen(mtm).expect("no main screen");
-    let screen_frame = screen.frame();
-
-    let panel_frame = NSRect::new(
-        NSPoint::new(screen_frame.origin.x, screen_frame.origin.y),
-        NSSize::new(screen_frame.size.width, BAR_HEIGHT),
-    );
+    let panel_frame = bar_frame(mtm);
 
     let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
     let panel: Retained<NSPanel> = NSPanel::initWithContentRect_styleMask_backing_defer(
@@ -206,6 +267,7 @@ fn main() {
     // spike: showing the panel must not steal key/focus from whatever the user was doing.
     panel.orderFrontRegardless();
 
+    subscribe_screen_notifications();
     model::start(render_windows);
 
     app.run();
