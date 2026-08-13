@@ -64,6 +64,25 @@ define_class!(
             crate::pins::toggle(&bundle_id.to_string());
             crate::render_windows();
         }
+
+        // Wired up on the permanent Applications button (see main.rs) — pops the app list.
+        #[unsafe(method(showApplicationsMenu:))]
+        fn show_applications_menu(&self, sender: &NSButton) {
+            crate::apps_menu::show(sender);
+        }
+
+        // Wired up per-item on the Applications menu (see apps_menu.rs) — same
+        // representedObject convention as `togglePin:` above.
+        #[unsafe(method(launchApp:))]
+        fn launch_app(&self, sender: &NSMenuItem) {
+            let Some(bundle_id) = sender.representedObject() else {
+                return;
+            };
+            let Some(bundle_id) = bundle_id.downcast_ref::<NSString>() else {
+                return;
+            };
+            crate::taskbar::launch(&bundle_id.to_string());
+        }
     }
 );
 

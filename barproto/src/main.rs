@@ -1,5 +1,8 @@
+mod apps;
+mod apps_menu;
 mod ax;
 mod button_target;
+mod hotkeys;
 mod hover_view;
 mod model;
 mod pins;
@@ -13,9 +16,9 @@ use objc2::rc::Retained;
 use objc2::{sel, AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDidChangeScreenParametersNotification,
-    NSBackingStoreType, NSBezelStyle, NSButton, NSCellImagePosition, NSFont, NSImageScaling,
-    NSMainMenuWindowLevel, NSMenu, NSMenuItem, NSPanel, NSScreen, NSTextAlignment, NSTextField,
-    NSTrackingArea, NSTrackingAreaOptions, NSUserInterfaceItemIdentification,
+    NSBackingStoreType, NSBezelStyle, NSButton, NSCellImagePosition, NSFont, NSImage,
+    NSImageScaling, NSMainMenuWindowLevel, NSMenu, NSMenuItem, NSPanel, NSScreen, NSTextAlignment,
+    NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSUserInterfaceItemIdentification,
     NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{
@@ -190,8 +193,10 @@ pub(crate) fn render_windows() {
         let mut buttons = Vec::new();
         let mut dot_labels = Vec::new();
         let mut tracking_areas = Vec::new();
+        // Reserves one icon-width at the left edge for the permanent Applications button,
+        // which `main()` creates once and never rebuilds here.
         for (i, slot) in slots.iter().enumerate() {
-            let x = i as f64 * button_width;
+            let x = ICON_BUTTON_WIDTH + i as f64 * button_width;
             let rect = NSRect::new(
                 NSPoint::new(x + BUTTON_MARGIN, BUTTON_MARGIN + DOT_ROW_HEIGHT),
                 NSSize::new(button_width - BUTTON_MARGIN * 2.0, icon_height),
@@ -356,6 +361,37 @@ fn main() {
     let content_view = hover_view::HoverContentView::new(mtm);
     panel.setContentView(Some(&content_view));
 
+    // Set before building any button below, since they all need it for target/action wiring.
+    PANEL.with(|p| *p.borrow_mut() = Some(panel.clone()));
+    BUTTON_TARGET.with(|t| *t.borrow_mut() = Some(ButtonTarget::new()));
+    let target = BUTTON_TARGET.with(|t| t.borrow().clone());
+
+    // The Applications button — permanent, left edge, like CLOCK never torn down/rebuilt by
+    // `render_windows`. Reserves its own icon-width slot via the offset in that function.
+    let apps_rect = NSRect::new(
+        NSPoint::new(BUTTON_MARGIN, BUTTON_MARGIN + DOT_ROW_HEIGHT),
+        NSSize::new(
+            ICON_BUTTON_WIDTH - BUTTON_MARGIN * 2.0,
+            BAR_HEIGHT - BUTTON_MARGIN * 2.0 - DOT_ROW_HEIGHT,
+        ),
+    );
+    let apps_button = NSButton::initWithFrame(NSButton::alloc(mtm), apps_rect);
+    apps_button.setBordered(true);
+    apps_button.setBezelStyle(NSBezelStyle::Toolbar);
+    apps_button.setImagePosition(NSCellImagePosition::ImageOnly);
+    apps_button.setImageScaling(NSImageScaling::ScaleProportionallyDown);
+    if let Some(icon) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str("square.grid.2x2"),
+        Some(&NSString::from_str("Applications")),
+    ) {
+        apps_button.setImage(Some(&icon));
+    }
+    if let Some(target) = &target {
+        unsafe { apps_button.setTarget(Some(target)) };
+        unsafe { apps_button.setAction(Some(sel!(showApplicationsMenu:))) };
+    }
+    content_view.addSubview(&apps_button);
+
     let clock_field = NSTextField::labelWithString(&clock_text(), mtm);
     clock_field.setFont(Some(&NSFont::systemFontOfSize(CLOCK_FONT_SIZE)));
     clock_field.setAlignment(NSTextAlignment::Right);
@@ -376,14 +412,12 @@ fn main() {
     content_view.addSubview(&clock_field);
     CLOCK.with(|c| *c.borrow_mut() = Some(clock_field));
 
-    PANEL.with(|p| *p.borrow_mut() = Some(panel.clone()));
-    BUTTON_TARGET.with(|t| *t.borrow_mut() = Some(ButtonTarget::new()));
-
     // `orderFrontRegardless`, not `makeKeyAndOrderFront` — this is the whole point of the
     // spike: showing the panel must not steal key/focus from whatever the user was doing.
     panel.orderFrontRegardless();
 
     subscribe_screen_notifications();
+    hotkeys::install();
     model::start(render_windows);
 
     app.run();
