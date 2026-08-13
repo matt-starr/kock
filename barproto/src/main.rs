@@ -8,10 +8,10 @@ use objc2::rc::Retained;
 use objc2::{sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSButton, NSCellImagePosition,
-    NSImageScaling, NSMainMenuWindowLevel, NSPanel, NSRunningApplication, NSScreen,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSFont, NSImageScaling, NSMainMenuWindowLevel, NSPanel, NSRunningApplication, NSScreen,
+    NSTextAlignment, NSTextField, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSDate, NSDateFormatter, NSDateFormatterStyle, NSPoint, NSRect, NSSize, NSString};
 
 use button_target::ButtonTarget;
 
@@ -19,6 +19,8 @@ const BAR_HEIGHT: f64 = 44.0;
 const BUTTON_WIDTH: f64 = 180.0;
 const BUTTON_MARGIN: f64 = 2.0;
 const MAX_TITLE_CHARS: usize = 24;
+const CLOCK_WIDTH: f64 = 70.0;
+const CLOCK_FONT_SIZE: f64 = 15.0;
 
 thread_local! {
     // Set once in `main`; read by `render_windows`, which must be a plain `fn()` (no
@@ -28,9 +30,31 @@ thread_local! {
     // is enough (the window to raise is read from the sender's `tag`, not from any state
     // held here).
     static BUTTON_TARGET: RefCell<Option<Retained<ButtonTarget>>> = const { RefCell::new(None) };
+    // The window buttons `render_windows` tears down and rebuilds every cycle. Tracked
+    // explicitly (rather than clearing every subview of the content view) so permanent
+    // corner widgets like `CLOCK` survive redraws instead of being wiped along with them.
+    static BUTTONS: RefCell<Vec<Retained<NSButton>>> = RefCell::new(Vec::new());
+    static CLOCK: RefCell<Option<Retained<NSTextField>>> = const { RefCell::new(None) };
+}
+
+fn clock_text() -> Retained<NSString> {
+    NSDateFormatter::localizedStringFromDate_dateStyle_timeStyle(
+        &NSDate::now(),
+        NSDateFormatterStyle::NoStyle,
+        NSDateFormatterStyle::ShortStyle,
+    )
+}
+
+fn update_clock() {
+    CLOCK.with(|c| {
+        if let Some(field) = c.borrow().as_ref() {
+            field.setStringValue(&clock_text());
+        }
+    });
 }
 
 fn render_windows() {
+    update_clock();
     PANEL.with(|p| {
         let Some(panel) = p.borrow().clone() else {
             return;
@@ -38,10 +62,13 @@ fn render_windows() {
         let mtm = MainThreadMarker::new().expect("must run on the main thread");
         let content_view = panel.contentView().expect("panel has no content view");
 
-        for view in content_view.subviews().iter() {
-            view.removeFromSuperview();
-        }
+        BUTTONS.with(|b| {
+            for button in b.borrow_mut().drain(..) {
+                button.removeFromSuperview();
+            }
+        });
 
+        let mut buttons = Vec::new();
         for (i, window) in model::current().iter().enumerate() {
             let x = i as f64 * BUTTON_WIDTH;
             let rect = NSRect::new(
@@ -72,7 +99,18 @@ fn render_windows() {
             }
 
             content_view.addSubview(&button);
+            buttons.push(button);
         }
+        BUTTONS.with(|b| *b.borrow_mut() = buttons);
+
+        // `addSubview:` on a view already in the hierarchy just reorders it to the front
+        // rather than adding a duplicate, so this keeps the clock above the window buttons
+        // even once enough of them are open to reach the right edge of the bar.
+        CLOCK.with(|c| {
+            if let Some(field) = c.borrow().as_ref() {
+                content_view.addSubview(field);
+            }
+        });
     });
 }
 
@@ -127,6 +165,27 @@ fn main() {
     // this it would free itself the moment anything ordered it out — nothing else in this
     // spike holds a strong reference beyond `panel` itself living on main()'s stack.
     unsafe { panel.setReleasedWhenClosed(false) };
+
+    let content_view = panel.contentView().expect("panel has no content view");
+    let clock_field = NSTextField::labelWithString(&clock_text(), mtm);
+    clock_field.setFont(Some(&NSFont::systemFontOfSize(CLOCK_FONT_SIZE)));
+    clock_field.setAlignment(NSTextAlignment::Right);
+    // `labelWithString` sizes the field to its default (small) font; `sizeToFit` recomputes
+    // that to match the font we just set, and its height is what we vertically center in the
+    // bar. Its width/origin get overwritten by the `setFrame` below, since we want a fixed
+    // column pinned to the right edge, not one that grows/shrinks with the current text.
+    clock_field.sizeToFit();
+    let clock_height = clock_field.frame().size.height;
+    let clock_rect = NSRect::new(
+        NSPoint::new(
+            panel_frame.size.width - CLOCK_WIDTH - BUTTON_MARGIN,
+            (BAR_HEIGHT - clock_height) / 2.0,
+        ),
+        NSSize::new(CLOCK_WIDTH - BUTTON_MARGIN, clock_height),
+    );
+    clock_field.setFrame(clock_rect);
+    content_view.addSubview(&clock_field);
+    CLOCK.with(|c| *c.borrow_mut() = Some(clock_field));
 
     PANEL.with(|p| *p.borrow_mut() = Some(panel.clone()));
     BUTTON_TARGET.with(|t| *t.borrow_mut() = Some(ButtonTarget::new()));
