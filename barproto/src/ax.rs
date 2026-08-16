@@ -1,14 +1,19 @@
+use std::ffi::c_void;
+
 use accessibility_sys::{
     kAXErrorNoValue, kAXErrorSuccess, kAXFrontmostAttribute, kAXMinimizedAttribute,
-    kAXRaiseAction, kAXSubroleAttribute, kAXTitleAttribute, kAXWindowsAttribute, AXError,
-    AXUIElementCopyAttributeValue, AXUIElementCreateApplication, AXUIElementPerformAction,
-    AXUIElementRef, AXUIElementSetAttributeValue,
+    kAXPositionAttribute, kAXRaiseAction, kAXSizeAttribute, kAXSubroleAttribute,
+    kAXTitleAttribute, kAXValueTypeCGPoint, kAXValueTypeCGSize, kAXWindowsAttribute,
+    AXError, AXUIElementCopyAttributeValue, AXUIElementCreateApplication,
+    AXUIElementPerformAction, AXUIElementRef, AXUIElementSetAttributeValue, AXValueCreate,
+    AXValueGetValue, AXValueRef, AXValueType,
 };
 use core_foundation::base::{CFType, TCFType};
 use core_foundation::boolean::CFBoolean;
 use core_foundation::string::CFString;
 use core_foundation_sys::array::{CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef};
 use core_foundation_sys::base::{CFRelease, CFRetain, CFTypeRef};
+use objc2_core_foundation::{CGPoint, CGSize};
 
 // Not in any public header — the one private API AeroSpace depends on, and it doesn't
 // require disabling SIP. AXUIElementRef itself isn't a stable key across refreshes (a
@@ -93,6 +98,47 @@ pub fn minimized(window_element: AXUIElementRef) -> bool {
         .and_then(|v| v.downcast_into::<CFBoolean>())
         .map(bool::from)
         .unwrap_or(false)
+}
+
+// AXPosition/AXSize come back wrapped in an `AXValueRef` (a boxed CGPoint/CGSize), not a
+// plain number/string like the other attributes here — `AXValueGetValue` unpacks it into the
+// raw C struct. `CGPoint`/`CGSize` are `#[repr(C)]` with the same field layout Quartz expects,
+// so writing straight into a `&mut T` via a `*mut c_void` is safe.
+fn read_ax_value<T: Default>(element: AXUIElementRef, attribute: &str, value_type: AXValueType) -> Option<T> {
+    let wrapped = copy_attribute(element, attribute).ok()?;
+    let ax_value = wrapped.as_concrete_TypeRef() as AXValueRef;
+    let mut out = T::default();
+    let ok = unsafe { AXValueGetValue(ax_value, value_type, &mut out as *mut T as *mut c_void) };
+    ok.then_some(out)
+}
+
+fn set_ax_value<T>(element: AXUIElementRef, attribute: &str, value_type: AXValueType, value: &T) {
+    let ax_value = unsafe { AXValueCreate(value_type, value as *const T as *const c_void) };
+    if ax_value.is_null() {
+        return;
+    }
+    let attr_name = CFString::new(attribute);
+    unsafe {
+        AXUIElementSetAttributeValue(element, attr_name.as_concrete_TypeRef(), ax_value as CFTypeRef);
+        CFRelease(ax_value as CFTypeRef);
+    }
+}
+
+/// Position and size in the Accessibility API's coordinate space: origin at the *top*-left
+/// of the main display, y increasing *downward* — the opposite of AppKit's bottom-left,
+/// y-up convention the rest of this app's own UI layout uses. Easy to flip a sign here by
+/// accident; there's no compiler check for it, only reasoning it through each time.
+pub fn frame(window_element: AXUIElementRef) -> Option<(CGPoint, CGSize)> {
+    let position = read_ax_value::<CGPoint>(window_element, kAXPositionAttribute, kAXValueTypeCGPoint)?;
+    let size = read_ax_value::<CGSize>(window_element, kAXSizeAttribute, kAXValueTypeCGSize)?;
+    Some((position, size))
+}
+
+// Blocking IPC into the target app, same as every other function in this module — callers
+// must run this on the AX serial queue, never the main thread.
+pub fn set_frame(window_element: AXUIElementRef, position: CGPoint, size: CGSize) {
+    set_ax_value(window_element, kAXPositionAttribute, kAXValueTypeCGPoint, &position);
+    set_ax_value(window_element, kAXSizeAttribute, kAXValueTypeCGSize, &size);
 }
 
 // Blocking IPC into the target app, same as every other function in this module — callers

@@ -8,8 +8,9 @@ use accessibility_sys::{
     kAXApplicationActivatedNotification, kAXErrorSuccess, kAXFocusedWindowChangedNotification,
     kAXTitleChangedNotification, kAXUIElementDestroyedNotification, kAXWindowCreatedNotification,
     kAXWindowDeminiaturizedNotification, kAXWindowMiniaturizedNotification,
-    AXObserverAddNotification, AXObserverCreate, AXObserverGetRunLoopSource, AXObserverRef,
-    AXUIElementCreateApplication, AXUIElementRef,
+    kAXWindowMovedNotification, kAXWindowResizedNotification, AXObserverAddNotification,
+    AXObserverCreate, AXObserverGetRunLoopSource, AXObserverRef, AXUIElementCreateApplication,
+    AXUIElementRef,
 };
 use block2::RcBlock;
 use core_foundation::base::TCFType;
@@ -23,6 +24,7 @@ use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorks
 use objc2_foundation::{NSNotification, NSString as ObjcNSString};
 
 use crate::ax;
+use crate::snap;
 
 // Every 1-3s per the handover; this is the *authoritative* rebuild, not an optimisation —
 // AXObserver notifications are lossy hints that a refresh is due, never applied as deltas.
@@ -128,6 +130,18 @@ pub fn raise(window_id: u32) {
     });
 }
 
+/// Lets other modules (currently just `snap`) piggyback on the same serial AX queue as
+/// everything else here, rather than each owning a separate one — AX calls into the same
+/// target process from two different queues at once is exactly the kind of thing that's
+/// unsafe to reason about, so there's deliberately only ever one.
+pub(crate) fn run_on_ax_queue(f: impl FnOnce() + Send + 'static) {
+    SCHEDULER.with(|s| {
+        if let Some((ax_queue, _)) = s.borrow().as_ref() {
+            ax_queue.exec_async(f);
+        }
+    });
+}
+
 fn run_cycle(ax_queue: DispatchRetained<DispatchQueue>) {
     // The AX enumeration below is blocking IPC into every other app on the system — it must
     // never run on the main thread, hence handing it to this dedicated serial queue.
@@ -187,7 +201,7 @@ struct ObserverHandle {
     run_loop_source: CFRunLoopSource,
 }
 
-const AX_NOTIFICATIONS: [&str; 7] = [
+const AX_NOTIFICATIONS: [&str; 9] = [
     kAXWindowCreatedNotification,
     kAXUIElementDestroyedNotification,
     kAXTitleChangedNotification,
@@ -195,6 +209,8 @@ const AX_NOTIFICATIONS: [&str; 7] = [
     kAXWindowDeminiaturizedNotification,
     kAXFocusedWindowChangedNotification,
     kAXApplicationActivatedNotification,
+    kAXWindowMovedNotification,
+    kAXWindowResizedNotification,
 ];
 
 // AXObserverCreate/AddNotification are registration calls (subscribe-and-return), not
@@ -256,14 +272,24 @@ fn teardown_observer(pid: i32) {
     unsafe { CFRelease(handle.observer as CFTypeRef) };
 }
 
-// No per-notification handling or refcon needed — any event at all just means "something
-// changed, re-poll soon"; the reconciliation poll is what actually re-derives truth.
+// Every notification still means "something changed, re-poll soon" — the reconciliation poll
+// is what re-derives the window *list*. Move/resize is the one exception: correcting a
+// window that now overlaps the bar (see `snap`) needs to happen right when it's dragged or
+// tiled there, not on the next up-to-2s poll tick, so that one case gets handled immediately
+// instead of waiting on the regular refresh.
 unsafe extern "C" fn ax_observer_callback(
     _observer: AXObserverRef,
-    _element: AXUIElementRef,
-    _notification: CFStringRef,
+    element: AXUIElementRef,
+    notification: CFStringRef,
     _refcon: *mut c_void,
 ) {
+    let name = unsafe { CFString::wrap_under_get_rule(notification) }.to_string();
+    if name == kAXWindowMovedNotification || name == kAXWindowResizedNotification {
+        // `element` is only guaranteed valid for this callback's duration; `snap::maybe_correct`
+        // retains it before this returns since the actual correction runs asynchronously on
+        // the AX queue.
+        snap::maybe_correct(element);
+    }
     trigger_refresh_now();
 }
 

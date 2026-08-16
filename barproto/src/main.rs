@@ -6,6 +6,7 @@ mod hotkeys;
 mod hover_view;
 mod model;
 mod pins;
+mod snap;
 mod taskbar;
 
 use std::cell::RefCell;
@@ -33,7 +34,9 @@ use button_target::ButtonTarget;
 // that doesn't exist yet.
 const SHOW_TITLES: bool = false;
 
-const BAR_HEIGHT: f64 = 44.0;
+// `pub(crate)` so `snap.rs` can compute where the bar's reserved strip sits without
+// duplicating the constant.
+pub(crate) const BAR_HEIGHT: f64 = 44.0;
 const BUTTON_WIDTH: f64 = 180.0;
 const ICON_BUTTON_WIDTH: f64 = 44.0;
 const BUTTON_MARGIN: f64 = 2.0;

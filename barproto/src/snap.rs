@@ -1,0 +1,74 @@
+use accessibility_sys::AXUIElementRef;
+use core_foundation_sys::base::{CFRetain, CFTypeRef};
+use objc2_core_graphics::{CGDisplayBounds, CGMainDisplayID};
+
+use crate::{ax, model};
+
+// `AXUIElementRef` is a raw pointer, so it isn't `Send` by default — but the whole point of
+// `model::run_on_ax_queue` is that only one queue ever touches AX elements at a time, so
+// handing one across to it is exactly as safe as the existing pattern of moving a
+// `pid`/`window_id` over to that same queue elsewhere in this codebase.
+struct SendableElement(AXUIElementRef);
+unsafe impl Send for SendableElement {}
+
+/// Corrects any window whose frame overlaps the bar's strip at the bottom of the screen —
+/// covers macOS's native edge-tiling gesture (drag to the top/side to fill the screen/half
+/// the screen) along with a plain manual resize or drag, since AX reports the same
+/// notification either way and there's no way to tell them apart from here. Matches how the
+/// real Dock affects *any* maximized window, not just ones tiled a specific way.
+///
+/// Can't do better than "react after the fact": the native tiling gesture's own size
+/// calculation happens inside WindowServer, entirely private and not observable mid-drag, so
+/// there's an unavoidable brief flash — the window fills the full height, then immediately
+/// shrinks to clear the bar — rather than the instant, seamless clip the real Dock gets.
+pub fn maybe_correct(element: AXUIElementRef) {
+    // Only valid for the calling observer callback's duration; this retain is what lets the
+    // correction run asynchronously on the AX queue instead of blocking that callback (which
+    // fires on the main thread) on IPC into another process.
+    unsafe { CFRetain(element as CFTypeRef) };
+    let element = SendableElement(element);
+    model::run_on_ax_queue(move || {
+        // `let element = element;` forces capturing the whole `SendableElement` (and its
+        // `unsafe impl Send`) rather than 2021-edition disjoint closure capture reaching
+        // straight through to the non-`Send` raw pointer field, which is what happens if
+        // only `element.0` ever appears in this body.
+        let element = element;
+        correct(element.0);
+        ax::release_window(element.0);
+    });
+}
+
+fn correct(element: AXUIElementRef) {
+    let Some((position, size)) = ax::frame(element) else {
+        return;
+    };
+
+    // Pure CoreGraphics, not AppKit's `NSScreen` — this runs on the AX queue, a background
+    // thread, and `NSScreen` requires the main thread. Its coordinate origin is the top-left
+    // of the main display, matching AX's position/size attributes (see the note on
+    // `ax::frame`), so no conversion is needed against `screen_height` below.
+    let screen_height = CGDisplayBounds(CGMainDisplayID()).size.height;
+
+    // The bar sits at the physical bottom of the screen in AppKit's own (bottom-left-origin)
+    // coordinates; flipped into AX's top-left-origin space, that's the *last* `BAR_HEIGHT`
+    // points of `screen_height` — i.e. everything from `screen_height - BAR_HEIGHT` downward.
+    let bar_top = screen_height - crate::BAR_HEIGHT;
+    let bottom_edge = position.y + size.height;
+    if bottom_edge <= bar_top {
+        return;
+    }
+
+    let corrected_height = bar_top - position.y;
+    if corrected_height <= 0.0 {
+        return;
+    }
+
+    ax::set_frame(
+        element,
+        position,
+        objc2_core_foundation::CGSize {
+            width: size.width,
+            height: corrected_height,
+        },
+    );
+}
