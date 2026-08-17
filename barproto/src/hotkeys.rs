@@ -141,7 +141,11 @@ fn open_apps_menu() {
     let Some(button) = crate::APPS_BUTTON.with(|b| b.borrow().clone()) else {
         return;
     };
-    crate::apps_menu::show(&button);
+    // `performClick` — not calling `apps_menu::show` directly — routes this through the exact
+    // same target/action dispatch a real mouse click on the button uses, rather than a second,
+    // hand-rolled call path that merely *intended* to match it. That's what a plain function
+    // call from here can't structurally guarantee.
+    unsafe { button.performClick(None) };
 }
 
 fn activate_slot(one_based_index: usize) {

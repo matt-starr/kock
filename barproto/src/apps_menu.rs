@@ -6,8 +6,9 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSBackingStoreType, NSBorderType, NSButton, NSCellImagePosition, NSControlTextDidChangeNotification,
-    NSFont, NSImage, NSImageScaling, NSMainMenuWindowLevel, NSPanel, NSScrollView, NSSearchField,
+    NSApplication, NSApplicationActivationOptions, NSBackingStoreType, NSBorderType, NSButton,
+    NSCellImagePosition, NSControlTextDidChangeNotification, NSFont, NSImage, NSImageScaling,
+    NSMainMenuWindowLevel, NSPanel, NSRunningApplication, NSScrollView, NSSearchField,
     NSUserInterfaceItemIdentification, NSView, NSWindowCollectionBehavior,
     NSWindowDidResignKeyNotification, NSWindowStyleMask, NSWorkspace,
 };
@@ -34,7 +35,7 @@ const SCROLL_HEIGHT: f64 = CELL_HEIGHT * VISIBLE_ROWS as f64;
 const PANEL_HEIGHT: f64 = PANEL_PADDING * 3.0 + SEARCH_HEIGHT + SCROLL_HEIGHT;
 
 struct MenuState {
-    panel: Retained<NSPanel>,
+    panel: Retained<AppsMenuPanel>,
     grid_view: Retained<AppsGridView>,
     scroll_view: Retained<NSScrollView>,
     search_field: Retained<AppsSearchField>,
@@ -46,6 +47,10 @@ struct MenuState {
     // leak one registration per menu open/close cycle.
     search_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
     resign_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+    // Whatever app was frontmost right before we activated ourselves — restored on close so
+    // keyboard focus lands back where the user actually was, instead of stranding it on
+    // barproto (which has no visible window or menu bar of its own to hand it back from).
+    previous_app: Option<Retained<NSRunningApplication>>,
 }
 
 thread_local! {
@@ -64,6 +69,9 @@ pub fn close() {
             center.removeObserver(state.resign_observer.as_ref());
         }
         state.panel.orderOut(None);
+        if let Some(previous_app) = state.previous_app.filter(|app| !app.isTerminated()) {
+            previous_app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
+        }
     }
 }
 
@@ -76,6 +84,10 @@ pub fn show(button: &NSButton) {
     }
 
     let mtm = MainThreadMarker::new().expect("must run on the main thread");
+    // Captured before we activate ourselves below, while it still reflects whichever real app
+    // the user was in — the main bar's own panel is a `NonactivatingPanel`, so the click that
+    // triggers this never changes it first.
+    let previous_app = NSWorkspace::sharedWorkspace().frontmostApplication();
     let Some(main_panel) = crate::PANEL.with(|p| p.borrow().clone()) else {
         return;
     };
@@ -92,13 +104,7 @@ pub fn show(button: &NSButton) {
     // Borderless but *not* `NonactivatingPanel` (unlike the main bar and the hover popup) —
     // this one needs to actually become key so the search field can take keyboard input.
     let style = NSWindowStyleMask::Borderless;
-    let panel: Retained<NSPanel> = NSPanel::initWithContentRect_styleMask_backing_defer(
-        NSPanel::alloc(mtm),
-        panel_frame,
-        style,
-        NSBackingStoreType::Buffered,
-        false,
-    );
+    let panel = AppsMenuPanel::new(mtm, panel_frame, style);
     panel.setLevel(NSMainMenuWindowLevel);
     panel.setCollectionBehavior(
         NSWindowCollectionBehavior::CanJoinAllSpaces
@@ -141,6 +147,20 @@ pub fn show(button: &NSButton) {
     scroll_view.setDocumentView(Some(&grid_view));
     content_view.addSubview(&scroll_view);
 
+    // A panel being "key" isn't enough on its own for the search field to actually receive
+    // keystrokes — barproto runs with `NSApplicationActivationPolicy::Accessory` and is never
+    // the active application otherwise (that's what keeps the main bar from stealing focus),
+    // so without this, keyboard input kept going to whichever app really was active.
+    //
+    // Deliberately the older `activateIgnoringOtherApps`, not the modern `activate` — `activate`
+    // is documented to allow the system to decline the request, and that's exactly what was
+    // happening when this was opened via the Option-tap global hotkey (routed through a
+    // `CGEventTap` callback dispatched onto the main queue) even though a real button click,
+    // landing here through completely normal AppKit event dispatch, worked fine every time.
+    // `activateIgnoringOtherApps` has no such opt-out, so it activates unconditionally
+    // regardless of how this code path was reached.
+    #[allow(deprecated)]
+    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
     panel.orderFrontRegardless();
     panel.makeKeyWindow();
     panel.makeFirstResponder(Some(&search_field));
@@ -157,6 +177,7 @@ pub fn show(button: &NSButton) {
         cell_buttons: RefCell::new(Vec::new()),
         search_observer,
         resign_observer,
+        previous_app,
     };
     rebuild_grid(mtm, &state);
 
@@ -185,7 +206,9 @@ fn subscribe_search_notifications(
     }
 }
 
-fn subscribe_resign_notifications(panel: &NSPanel) -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
+fn subscribe_resign_notifications(
+    panel: &AppsMenuPanel,
+) -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
     let center = NSNotificationCenter::defaultCenter();
     // Covers "clicked somewhere else entirely" — the menu's own buttons never trigger this,
     // since clicking inside the still-key panel doesn't resign it.
@@ -266,6 +289,40 @@ fn rebuild_grid(mtm: MainThreadMarker, state: &MenuState) {
     let clip_view = state.scroll_view.contentView();
     clip_view.scrollToPoint(NSPoint::new(0.0, 0.0));
     state.scroll_view.reflectScrolledClipView(&clip_view);
+}
+
+define_class!(
+    // SAFETY: NSPanel has no subclassing requirements beyond what's overridden here, and
+    // AppsMenuPanel doesn't implement Drop, so no `dealloc` override is needed.
+    #[unsafe(super(NSPanel))]
+    #[name = "BarProtoAppsMenuPanel"]
+    struct AppsMenuPanel;
+
+    impl AppsMenuPanel {
+        // A plain borderless `NSPanel` doesn't reliably return YES from this on its own — and
+        // without it, the panel never actually becomes key, which silently breaks both the
+        // search field (no real keyboard input reaches it) and the click-outside dismissal
+        // (it never resigns key because it was never key to begin with).
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key_window(&self) -> bool {
+            true
+        }
+    }
+);
+
+impl AppsMenuPanel {
+    fn new(mtm: MainThreadMarker, frame: NSRect, style: NSWindowStyleMask) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        unsafe {
+            msg_send![
+                super(this),
+                initWithContentRect: frame,
+                styleMask: style,
+                backing: NSBackingStoreType::Buffered,
+                defer: false,
+            ]
+        }
+    }
 }
 
 define_class!(
