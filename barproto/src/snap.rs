@@ -1,5 +1,6 @@
 use accessibility_sys::AXUIElementRef;
 use core_foundation_sys::base::{CFRetain, CFTypeRef};
+use objc2_core_foundation::{CGPoint, CGSize};
 use objc2_core_graphics::{CGDisplayBounds, CGMainDisplayID};
 
 use crate::{ax, model};
@@ -38,10 +39,30 @@ pub fn maybe_correct(element: AXUIElementRef) {
     });
 }
 
+// The bar only exists on the main display, so a window that's actually sitting on a secondary
+// monitor must never be corrected — even though every display shares one global CG coordinate
+// space, and a secondary monitor's own top-half-tile position can easily fall inside the same
+// y-range the main display's bar strip occupies. Judged by center point rather than the
+// top-left corner, so a window that's mostly on one display but overlaps the seam still reads
+// as belonging to it.
+fn on_main_display(position: CGPoint, size: CGSize) -> bool {
+    let main_bounds = CGDisplayBounds(CGMainDisplayID());
+    let center_x = position.x + size.width / 2.0;
+    let center_y = position.y + size.height / 2.0;
+    center_x >= main_bounds.origin.x
+        && center_x <= main_bounds.origin.x + main_bounds.size.width
+        && center_y >= main_bounds.origin.y
+        && center_y <= main_bounds.origin.y + main_bounds.size.height
+}
+
 fn correct(element: AXUIElementRef) {
     let Some((position, size)) = ax::frame(element) else {
         return;
     };
+
+    if !on_main_display(position, size) {
+        return;
+    }
 
     // Pure CoreGraphics, not AppKit's `NSScreen` — this runs on the AX queue, a background
     // thread, and `NSScreen` requires the main thread. Its coordinate origin is the top-left
