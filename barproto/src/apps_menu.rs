@@ -3,13 +3,14 @@ use std::ptr::NonNull;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSBackingStoreType, NSBorderType, NSButton,
-    NSCellImagePosition, NSControlTextDidChangeNotification, NSFont, NSImage, NSImageScaling,
-    NSMainMenuWindowLevel, NSPanel, NSRunningApplication, NSScrollView, NSScrollerStyle,
-    NSSearchField,
+    NSCellImagePosition, NSControl, NSControlTextDidChangeNotification, NSControlTextEditingDelegate,
+    NSFont, NSImage, NSImageScaling, NSMainMenuWindowLevel, NSPanel, NSRunningApplication,
+    NSScrollView, NSScrollerStyle, NSSearchField, NSSearchFieldDelegate, NSTextFieldDelegate,
+    NSTextView,
     NSUserInterfaceItemIdentification, NSView, NSWindowCollectionBehavior,
     NSWindowDidResignKeyNotification, NSWindowStyleMask, NSWorkspace,
 };
@@ -68,6 +69,20 @@ pub fn is_open() -> bool {
 }
 
 pub fn close() {
+    close_internal(true);
+}
+
+/// Same teardown as `close`, but skips restoring `previous_app` — used when the menu is
+/// closing because the user picked an app to raise/launch, which activates its own target
+/// right after this returns. Restoring `previous_app` first was a real bug, not just wasted
+/// work: two `activateWithOptions` calls in the same instant, one right after the other, can
+/// have the second one silently ignored by the system, which is exactly why picking an
+/// already-running app from the grid sometimes failed to actually bring it forward.
+pub(crate) fn close_for_launch() {
+    close_internal(false);
+}
+
+fn close_internal(restore_previous_app: bool) {
     if let Some(state) = MENU.with(|m| m.borrow_mut().take()) {
         let center = NSNotificationCenter::defaultCenter();
         unsafe {
@@ -75,6 +90,9 @@ pub fn close() {
             center.removeObserver(state.resign_observer.as_ref());
         }
         state.panel.orderOut(None);
+        if !restore_previous_app {
+            return;
+        }
         if let Some(previous_app) = state.previous_app.filter(|app| !app.isTerminated()) {
             previous_app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
         }
@@ -133,6 +151,13 @@ pub fn show(button: &NSButton) {
         NSSize::new(PANEL_WIDTH - PANEL_PADDING * 2.0, SEARCH_HEIGHT),
     ));
     search_field.setPlaceholderString(Some(&NSString::from_str("Search apps…")));
+    // `NSSearchField`'s own action-sending (via target/action, even with
+    // `sendsWholeSearchString` set) turned out to still fire on its own in some editing states
+    // — notably backspacing the field back to empty — not just on an actual Return press. The
+    // delegate hook below intercepts Return directly at the editing-command level instead,
+    // sidestepping the field's own action semantics entirely.
+    let delegate = ProtocolObject::from_ref(&*search_field);
+    unsafe { search_field.setDelegate(Some(delegate)) };
     content_view.addSubview(&search_field);
 
     let scroll_rect = NSRect::new(
@@ -301,6 +326,26 @@ fn rebuild_grid(mtm: MainThreadMarker, state: &MenuState) {
     state.scroll_view.reflectScrolledClipView(&clip_view);
 }
 
+// `cell_buttons` is populated in the same order as the filtered results `rebuild_grid` just
+// laid out, so the first one *is* the top search result — no separate bundle-id lookup needed.
+// Going through `performClick` (rather than reading its identifier and launching directly)
+// means Enter launches exactly the way clicking that same cell would, including closing the
+// menu via `launchGridApp:`.
+pub(crate) fn launch_first_result() {
+    // `performClick` below ends up calling back into `close()`, which needs its own mutable
+    // borrow of `MENU` — so the button has to be cloned (a cheap `Retained` refcount bump) and
+    // this borrow dropped *before* clicking it, not held across the call. Holding it here was
+    // an instant `BorrowMutError` panic the moment Enter was pressed.
+    let button = MENU.with(|m| {
+        m.borrow()
+            .as_ref()
+            .and_then(|state| state.cell_buttons.borrow().first().cloned())
+    });
+    if let Some(button) = button {
+        unsafe { button.performClick(None) };
+    }
+}
+
 define_class!(
     // SAFETY: NSPanel has no subclassing requirements beyond what's overridden here, and
     // AppsMenuPanel doesn't implement Drop, so no `dealloc` override is needed.
@@ -352,6 +397,33 @@ define_class!(
             close();
         }
     }
+
+    // Set as its own field editor delegate in `show()` — this is the actual, precise hook for
+    // "the user pressed Return", unlike `NSSearchField`'s built-in action-sending (which also
+    // fires on its own while merely editing/deleting text, not just on Return; see the comment
+    // where `setDelegate` is called).
+    unsafe impl NSControlTextEditingDelegate for AppsSearchField {
+        #[unsafe(method(control:textView:doCommandBySelector:))]
+        unsafe fn control_text_view_do_command_by_selector(
+            &self,
+            _control: &NSControl,
+            _text_view: &NSTextView,
+            command_selector: Sel,
+        ) -> bool {
+            if command_selector == sel!(insertNewline:) {
+                launch_first_result();
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    unsafe impl NSTextFieldDelegate for AppsSearchField {}
+
+    unsafe impl NSSearchFieldDelegate for AppsSearchField {}
+
+    unsafe impl NSObjectProtocol for AppsSearchField {}
 );
 
 impl AppsSearchField {

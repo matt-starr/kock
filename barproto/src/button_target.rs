@@ -76,13 +76,24 @@ define_class!(
         // grid cells are plain `NSButton`s rather than `NSMenuItem`s. Closing the menu here
         // (rather than leaving it to the next resign-key) is what makes picking an app feel
         // immediate instead of leaving a now-irrelevant grid hanging open.
+        //
+        // Same "raise if it already has a window, launch otherwise" rule as `buttonClicked:`
+        // above — without this, picking an already-running (but closed/minimized) app from
+        // the grid would relaunch/reopen it via `taskbar::launch` instead of just bringing its
+        // existing window forward.
         #[unsafe(method(launchGridApp:))]
         fn launch_grid_app(&self, sender: &NSButton) {
             let Some(bundle_id) = sender.identifier() else {
                 return;
             };
-            crate::apps_menu::close();
-            crate::taskbar::launch(&bundle_id.to_string());
+            let bundle_id = bundle_id.to_string();
+            crate::apps_menu::close_for_launch();
+            match crate::taskbar::slots().into_iter().find(|s| s.bundle_id == bundle_id) {
+                Some(slot) if !slot.windows.is_empty() => {
+                    crate::model::raise(slot.windows[0].window_id);
+                }
+                _ => crate::taskbar::launch(&bundle_id),
+            }
         }
     }
 );

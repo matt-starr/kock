@@ -94,25 +94,18 @@ pub fn icon_for(slot: &Slot) -> Option<Retained<NSImage>> {
 }
 
 /// Used when an icon is clicked with no windows open — either a pinned app that isn't running
-/// yet, or one that is running but currently has zero windows (Spotify et al keep running with
-/// their window closed rather than quitting).
+/// yet, or one that is running but currently has zero windows, whether because it keeps running
+/// with its window closed (Spotify et al) or because the window itself was actually closed via
+/// its own close button (Slack et al) rather than the app quitting.
 ///
-/// For the latter case, `openApplicationAtURL` alone isn't enough: against an already-running
-/// process it just sends the app a "reopen" Apple Event, and it's then up to that app's own
-/// reopen handler to actually bring itself frontmost — which isn't reliable (Spotify has been
-/// seen unhiding its window without raising it above whatever was already in front). Activating
-/// the running instance directly guarantees it, so that's tried first; `openApplicationAtURL`
-/// is the fallback for a genuinely fresh launch, which reliably ends up frontmost on its own.
+/// Both need `openApplicationAtURL` — against an already-running process, that's what sends
+/// the "reopen" Apple Event a real Dock-icon click would, which is the only thing that actually
+/// recreates/unhides the main window if there isn't one; plain activation has nothing to bring
+/// forward otherwise. But that event's own activation isn't reliable on its own either (Spotify
+/// has been seen unhiding its window without raising it above whatever was already in front),
+/// so activating the running instance directly, every time, is what actually guarantees it ends
+/// up frontmost.
 pub fn launch(bundle_id: &str) {
-    let running =
-        NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(bundle_id));
-    if running.count() > 0 {
-        for app in running.iter() {
-            app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
-        }
-        return;
-    }
-
     let Some(url) = app_url(bundle_id) else {
         return;
     };
@@ -122,4 +115,10 @@ pub fn launch(bundle_id: &str) {
         &config,
         None,
     );
+
+    let running =
+        NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(bundle_id));
+    for app in running.iter() {
+        app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
+    }
 }
