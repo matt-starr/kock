@@ -133,6 +133,12 @@ fn relayout() {
             ));
         }
     });
+
+    // The bar just moved to a (possibly) new main display, but windows that were already
+    // sitting still don't get an AX move/resize notification just because the *screen*
+    // changed under them — without this, snap-to-edge silently stops correcting any window
+    // that isn't dragged or resized again after a monitor switch.
+    snap::recheck_all();
 }
 
 fn subscribe_screen_notifications() {

@@ -1,5 +1,6 @@
 use accessibility_sys::AXUIElementRef;
 use core_foundation_sys::base::{CFRetain, CFTypeRef};
+use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
 use objc2_core_foundation::{CGPoint, CGSize};
 use objc2_core_graphics::{CGDisplayBounds, CGMainDisplayID};
 
@@ -36,6 +37,28 @@ pub fn maybe_correct(element: AXUIElementRef) {
         let element = element;
         correct(element.0);
         ax::release_window(element.0);
+    });
+}
+
+/// Re-checks every open window against the bar's current position, rather than waiting for
+/// the next AX move/resize notification on each one. `maybe_correct` alone only fires from
+/// per-window AX notifications, but switching which display is main — connecting/disconnecting
+/// a monitor, or just toggling the laptop screen vs. an external one — moves the bar without
+/// necessarily moving any window from the app's own point of view, so no such notification
+/// ever fires for windows that were already sitting still. Call this alongside `relayout()`
+/// whenever the screen configuration changes so previously-correct windows don't stay stuck
+/// under the bar's new position.
+pub fn recheck_all() {
+    model::run_on_ax_queue(|| {
+        for app in NSWorkspace::sharedWorkspace().runningApplications().iter() {
+            if app.activationPolicy() != NSApplicationActivationPolicy::Regular {
+                continue;
+            }
+            for window in ax::windows_for_pid(app.processIdentifier()) {
+                correct(window);
+                ax::release_window(window);
+            }
+        }
     });
 }
 
