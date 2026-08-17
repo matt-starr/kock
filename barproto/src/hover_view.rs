@@ -9,7 +9,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
-use crate::{taskbar, BUTTONS, BUTTON_TARGET, PANEL};
+use crate::{taskbar, APPS_BUTTON, APPS_HOVER_SHADE, BUTTONS, BUTTON_TARGET, HOVER_SHADES, PANEL};
 
 const ROW_HEIGHT: f64 = 22.0;
 const ROW_WIDTH: f64 = 220.0;
@@ -58,14 +58,35 @@ fn button_identifier(button: &NSButton) -> Option<String> {
     button.identifier().map(|s| s.to_string())
 }
 
-fn set_icon_highlighted(bundle_id: &str, highlighted: bool) {
+/// Shows or hides the icon's hover wash — the faint panel `render_windows` already built and
+/// parked behind every button (see `HOVER_SHADES` there, which is index-aligned with
+/// `BUTTONS`). Toggling an existing view's visibility, rather than restyling the button or
+/// re-rendering the bar, is what keeps hover feedback instant and geometry-free: the icon
+/// itself never changes size, which is what a bezel-based highlight did.
+fn set_icon_hovered(bundle_id: &str, hovered: bool) {
     BUTTONS.with(|b| {
-        for button in b.borrow().iter() {
-            if button_identifier(button).as_deref() == Some(bundle_id) {
-                button.setBordered(highlighted);
+        HOVER_SHADES.with(|s| {
+            for (button, shade) in b.borrow().iter().zip(s.borrow().iter()) {
+                if button_identifier(button).as_deref() == Some(bundle_id) {
+                    shade.setHidden(!hovered);
+                }
             }
+        })
+    });
+}
+
+/// The Applications button gets the same wash, but its own storage — it's permanent, so it
+/// isn't in the per-render `HOVER_SHADES` list, and it has no bundle id to be found by.
+fn set_apps_hovered(hovered: bool) {
+    APPS_HOVER_SHADE.with(|s| {
+        if let Some(shade) = s.borrow().as_ref() {
+            shade.setHidden(!hovered);
         }
     });
+}
+
+fn is_apps_button(button: &NSButton) -> bool {
+    APPS_BUTTON.with(|b| b.borrow().as_deref().is_some_and(|apps| apps == button))
 }
 
 pub fn close_popup() {
@@ -117,8 +138,12 @@ define_class!(
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
             if let Some(bundle_id) = HOVERED_ID.with(|h| h.borrow_mut().take()) {
-                set_icon_highlighted(&bundle_id, false);
+                set_icon_hovered(&bundle_id, false);
             }
+            // Unconditional rather than tracked: the Applications button is the one region
+            // whose hover state isn't a bundle id, and clearing an already-clear wash costs a
+            // single `setHidden`.
+            set_apps_hovered(false);
             maybe_close_popup();
         }
     }
@@ -138,12 +163,19 @@ impl HoverContentView {
         let Some(button) = view.downcast_ref::<NSButton>() else {
             return;
         };
+        // The Applications button shades like any other icon, but stops there — it stands for
+        // the app list, not for a running app with windows to pick between, so there's no
+        // hover popup to open and nothing to remember in HOVERED_ID.
+        if is_apps_button(button) {
+            set_apps_hovered(true);
+            return;
+        }
         let Some(bundle_id) = button_identifier(button) else {
             return;
         };
 
         HOVERED_ID.with(|h| *h.borrow_mut() = Some(bundle_id.clone()));
-        set_icon_highlighted(&bundle_id, true);
+        set_icon_hovered(&bundle_id, true);
         show_or_update_popup(&bundle_id, button);
     }
 }

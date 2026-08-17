@@ -17,7 +17,7 @@ use objc2::rc::Retained;
 use objc2::{sel, AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDidChangeScreenParametersNotification,
-    NSBackingStoreType, NSBezelStyle, NSBox, NSBoxType, NSButton, NSCellImagePosition, NSColor,
+    NSBackingStoreType, NSBox, NSBoxType, NSButton, NSCellImagePosition, NSColor,
     NSFont, NSImage, NSImageScaling, NSMainMenuWindowLevel, NSMenu, NSMenuItem, NSPanel, NSScreen,
     NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions,
     NSUserInterfaceItemIdentification, NSWindowCollectionBehavior, NSWindowStyleMask,
@@ -47,6 +47,13 @@ const CLOCK_FONT_SIZE: f64 = 15.0;
 // Baked into the binary rather than loaded from a Resources dir at runtime — bundle-barproto.sh
 // doesn't copy any resources into the .app, and embedding avoids needing to teach it to.
 const APPS_ICON_BYTES: &[u8] = include_bytes!("../kock.png");
+// kock.png is cropped tight to its artwork, whereas real app icons ship with transparent
+// margin baked into their canvas (macOS's icon grid leaves roughly a tenth of each side
+// empty). Fitting both to the same 40pt button frame therefore draws this one visibly larger
+// than every icon beside it — so it gets an explicit drawn size instead, matching where a real
+// icon's artwork actually lands inside its square. Only needed here because this is the one
+// icon that isn't a genuine app icon.
+const APPS_ICON_SIZE: f64 = 32.0;
 
 fn apps_icon() -> Option<Retained<NSImage>> {
     let data = NSData::with_bytes(APPS_ICON_BYTES);
@@ -69,6 +76,12 @@ const BADGE_Y_OFFSET: f64 = 2.0;
 // compete with the icon sitting on top of it.
 const ACTIVE_SHADE_ALPHA: f64 = 0.25;
 const ACTIVE_SHADE_RADIUS: f64 = 6.0;
+// The hover wash — same panel, same accent, deliberately much fainter than the active one.
+// Hover is a "the pointer is here" hint, not a state worth remembering, so it has to stay
+// clearly weaker than the active shading it sits next to on the same bar. Both can apply to
+// the same icon at once (hovering the app you're already in), where they simply stack into a
+// slightly stronger wash.
+const HOVER_SHADE_ALPHA: f64 = 0.10;
 
 thread_local! {
     // Set once in `main`; read by `render_windows`, which must be a plain `fn()` (no
@@ -90,6 +103,10 @@ thread_local! {
     static INDICATOR_BARS: RefCell<Vec<Retained<NSBox>>> = RefCell::new(Vec::new());
     // The (at most one) active-app shading panel — same teardown/rebuild treatment as BUTTONS.
     static ACTIVE_SHADES: RefCell<Vec<Retained<NSBox>>> = RefCell::new(Vec::new());
+    // The per-icon hover wash panels — one per button, built hidden and index-aligned with
+    // BUTTONS, so hover_view can flip the right one straight from a button's position rather
+    // than rebuilding anything. Same teardown/rebuild treatment as BUTTONS.
+    pub(crate) static HOVER_SHADES: RefCell<Vec<Retained<NSBox>>> = RefCell::new(Vec::new());
     // The per-icon "multiple windows" plus badges — same teardown/rebuild treatment as
     // BUTTONS. Two views per badge: a round colored backdrop and the "+" text drawn over it.
     static BADGE_CIRCLES: RefCell<Vec<Retained<NSBox>>> = RefCell::new(Vec::new());
@@ -102,6 +119,9 @@ thread_local! {
     // Set once in `main`; read by `hotkeys.rs` so the Option-tap gesture can open the
     // Applications menu positioned exactly like a real click on this same button.
     pub(crate) static APPS_BUTTON: RefCell<Option<Retained<NSButton>>> = const { RefCell::new(None) };
+    // The Applications button's own hover wash — permanent like the button it sits behind,
+    // rather than living in HOVER_SHADES, which `render_windows` wipes every cycle.
+    pub(crate) static APPS_HOVER_SHADE: RefCell<Option<Retained<NSBox>>> = const { RefCell::new(None) };
 }
 
 fn clock_text() -> Retained<NSString> {
@@ -179,6 +199,19 @@ fn subscribe_screen_notifications() {
     std::mem::forget(block);
 }
 
+/// A rounded accent-tinted panel filling an icon's whole hit box, drawn *behind* the button
+/// itself. Both shadings on the bar — active-app and hover — are this same shape at different
+/// alphas, so they read as one family rather than two unrelated effects, and neither one
+/// touches the button's own bezel (which would inset and visibly shrink the icon).
+fn shade_box(mtm: MainThreadMarker, rect: NSRect, alpha: f64) -> Retained<NSBox> {
+    let shade = NSBox::initWithFrame(NSBox::alloc(mtm), rect);
+    shade.setBoxType(NSBoxType::Custom);
+    shade.setBorderWidth(0.0);
+    shade.setCornerRadius(ACTIVE_SHADE_RADIUS);
+    shade.setFillColor(&NSColor::controlAccentColor().colorWithAlphaComponent(alpha));
+    shade
+}
+
 fn update_clock() {
     CLOCK.with(|c| {
         if let Some(field) = c.borrow().as_ref() {
@@ -211,6 +244,11 @@ pub(crate) fn render_windows() {
                 shade.removeFromSuperview();
             }
         });
+        HOVER_SHADES.with(|d| {
+            for shade in d.borrow_mut().drain(..) {
+                shade.removeFromSuperview();
+            }
+        });
         BADGE_CIRCLES.with(|d| {
             for circle in d.borrow_mut().drain(..) {
                 circle.removeFromSuperview();
@@ -234,6 +272,7 @@ pub(crate) fn render_windows() {
         let mut buttons = Vec::new();
         let mut indicator_bars = Vec::new();
         let mut active_shades = Vec::new();
+        let mut hover_shades = Vec::new();
         let mut badge_circles = Vec::new();
         let mut badges = Vec::new();
         let mut tracking_areas = Vec::new();
@@ -249,15 +288,11 @@ pub(crate) fn render_windows() {
             );
 
             let button = NSButton::initWithFrame(NSButton::alloc(mtm), rect);
-            // Bordered only while the mouse is over it would be the native
-            // `showsBorderOnlyWhileMouseInside` route, but that's this panel's own internal
-            // hover tracking, of uncertain reliability on a window that never becomes key —
-            // so instead `hover_view` drives `setBordered` directly off the same tracking
-            // areas already proven to work for the hover menu below. Restoring it here from
-            // `is_hovered` keeps the highlight from blinking off every time a poll rebuilds
-            // the buttons mid-hover.
-            button.setBezelStyle(NSBezelStyle::Toolbar);
-            button.setBordered(hover_view::is_hovered(&slot.bundle_id));
+            // Never bordered, hover included: a bezel insets the image inside the button's
+            // frame, so borrowing it as the hover highlight made the icon visibly shrink at
+            // exactly the moment the pointer arrived. The hover wash below marks the icon
+            // without touching its geometry.
+            button.setBordered(false);
             if SHOW_TITLES {
                 button.setTitle(&NSString::from_str(&truncate(&slot.app_name, MAX_TITLE_CHARS)));
                 button.setImagePosition(NSCellImagePosition::ImageLeft);
@@ -306,16 +341,20 @@ pub(crate) fn render_windows() {
             // to decide between raise and minimize — one definition, so the shading always
             // means "clicking this puts it away".
             if taskbar::is_active(slot) {
-                let shade = NSBox::initWithFrame(NSBox::alloc(mtm), rect);
-                shade.setBoxType(NSBoxType::Custom);
-                shade.setBorderWidth(0.0);
-                shade.setCornerRadius(ACTIVE_SHADE_RADIUS);
-                shade.setFillColor(
-                    &NSColor::controlAccentColor().colorWithAlphaComponent(ACTIVE_SHADE_ALPHA),
-                );
+                let shade = shade_box(mtm, rect, ACTIVE_SHADE_ALPHA);
                 content_view.addSubview(&shade);
                 active_shades.push(shade);
             }
+
+            // Built for every icon, not just the hovered one, and simply kept hidden: hover
+            // then costs `hover_view` one `setHidden` on an existing view instead of a
+            // teardown-and-rebuild of the whole bar, which is what keeps it feeling instant.
+            // Seeding `hidden` from `is_hovered` is what stops the wash blinking off whenever
+            // a poll rebuilds the buttons mid-hover.
+            let hover_shade = shade_box(mtm, rect, HOVER_SHADE_ALPHA);
+            hover_shade.setHidden(!hover_view::is_hovered(&slot.bundle_id));
+            content_view.addSubview(&hover_shade);
+            hover_shades.push(hover_shade);
 
             content_view.addSubview(&button);
 
@@ -390,6 +429,7 @@ pub(crate) fn render_windows() {
         BUTTONS.with(|b| *b.borrow_mut() = buttons);
         INDICATOR_BARS.with(|d| *d.borrow_mut() = indicator_bars);
         ACTIVE_SHADES.with(|d| *d.borrow_mut() = active_shades);
+        HOVER_SHADES.with(|d| *d.borrow_mut() = hover_shades);
         BADGE_CIRCLES.with(|d| *d.borrow_mut() = badge_circles);
         BADGES.with(|d| *d.borrow_mut() = badges);
         TRACKING_AREAS.with(|t| *t.borrow_mut() = tracking_areas);
@@ -477,16 +517,26 @@ fn main() {
             BAR_HEIGHT - BUTTON_MARGIN * 2.0,
         ),
     );
+    // Its hover wash, added first so it sits behind the button — same treatment, and the same
+    // reason, as the taskbar icons' in `render_windows`. Permanent rather than rebuilt, since
+    // the button it belongs to is.
+    let apps_hover_shade = shade_box(mtm, apps_rect, HOVER_SHADE_ALPHA);
+    apps_hover_shade.setHidden(true);
+    content_view.addSubview(&apps_hover_shade);
+    APPS_HOVER_SHADE.with(|s| *s.borrow_mut() = Some(apps_hover_shade));
+
     let apps_button = NSButton::initWithFrame(NSButton::alloc(mtm), apps_rect);
-    apps_button.setBordered(true);
-    apps_button.setBezelStyle(NSBezelStyle::Toolbar);
+    // Unbordered like the app icons — the wash above is this button's hover feedback now, and
+    // a permanent bezel would leave it the one icon on the bar drawn inset from its frame.
+    apps_button.setBordered(false);
     apps_button.setImagePosition(NSCellImagePosition::ImageOnly);
-    // `ScaleProportionallyDown` (used by the regular app icons) never scales *up* — fine for
-    // real app icons, which typically come as large source images, but `kock.png` is cropped
-    // tight to its content now, and without upscaling it rendered tiny inside the button's
-    // full icon-square frame. `UpOrDown` fills that frame either way, aspect preserved.
-    apps_button.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+    // `ScaleNone` plus an explicit image size, rather than any of the fit-to-frame modes: with
+    // the button's bezel gone there's no longer an inset to sit inside, so a scaling mode
+    // would run the artwork to the frame's very edge (see `APPS_ICON_SIZE`). Setting the size
+    // on the image and telling the button not to rescale it centers it at exactly that size.
+    apps_button.setImageScaling(NSImageScaling::ScaleNone);
     if let Some(icon) = apps_icon() {
+        icon.setSize(NSSize::new(APPS_ICON_SIZE, APPS_ICON_SIZE));
         apps_button.setImage(Some(&icon));
     }
     if let Some(target) = &target {
@@ -495,6 +545,20 @@ fn main() {
     }
     content_view.addSubview(&apps_button);
     APPS_BUTTON.with(|b| *b.borrow_mut() = Some(apps_button.clone()));
+
+    // Deliberately not pushed into TRACKING_AREAS: that list exists so `render_windows` can
+    // remove the areas it rebuilds each cycle, and this one belongs to a button that's never
+    // rebuilt. `addTrackingArea:` retains it, so letting our own reference drop is fine.
+    let apps_tracking_area = unsafe {
+        NSTrackingArea::initWithRect_options_owner_userInfo(
+            NSTrackingArea::alloc(),
+            apps_rect,
+            NSTrackingAreaOptions::MouseEnteredAndExited | NSTrackingAreaOptions::ActiveAlways,
+            Some(&content_view),
+            None,
+        )
+    };
+    content_view.addTrackingArea(&apps_tracking_area);
 
     let clock_field = NSTextField::labelWithString(&clock_text(), mtm);
     clock_field.setFont(Some(&NSFont::systemFontOfSize(CLOCK_FONT_SIZE)));
