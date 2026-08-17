@@ -17,10 +17,10 @@ use objc2::rc::Retained;
 use objc2::{sel, AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDidChangeScreenParametersNotification,
-    NSBackingStoreType, NSBezelStyle, NSButton, NSCellImagePosition, NSFont, NSImage,
-    NSImageScaling, NSMainMenuWindowLevel, NSMenu, NSMenuItem, NSPanel, NSScreen, NSTextAlignment,
-    NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSUserInterfaceItemIdentification,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSBackingStoreType, NSBezelStyle, NSBox, NSBoxType, NSButton, NSCellImagePosition, NSColor,
+    NSFont, NSImage, NSImageScaling, NSMainMenuWindowLevel, NSMenu, NSMenuItem, NSPanel, NSScreen,
+    NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions,
+    NSUserInterfaceItemIdentification, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSDate, NSDateFormatter, NSDateFormatterStyle, NSNotification, NSNotificationCenter, NSPoint,
@@ -43,14 +43,17 @@ const BUTTON_MARGIN: f64 = 2.0;
 const MAX_TITLE_CHARS: usize = 24;
 const CLOCK_WIDTH: f64 = 70.0;
 const CLOCK_FONT_SIZE: f64 = 15.0;
-// Strip reserved at the bottom of each icon button for the "how many windows" dot row —
-// carved out of BAR_HEIGHT rather than added on top of it, so the bar's overall height is
-// unaffected.
-const DOT_ROW_HEIGHT: f64 = 12.0;
-const DOT_FONT_SIZE: f64 = 9.0;
-// Beyond this many windows the row would start crowding a 44px-wide button; further windows
-// are still switchable via the hover tooltip, just not individually represented by a dot.
-const MAX_DOTS: usize = 5;
+// KDE-style "has a window" indicator: a thin bar along the top edge of the icon, drawn over
+// the button rather than carved out of its height, so the icon itself stays full-height and
+// vertically centered.
+const INDICATOR_HEIGHT: f64 = 3.0;
+// KDE-style "more than one window" badge, overlaid on the icon rather than occupying its own
+// row.
+const BADGE_SIZE: f64 = 13.0;
+const BADGE_FONT_SIZE: f64 = 9.0;
+// Nudges the badge up off the icon square's bottom edge — purely a visual tweak, no layout
+// significance.
+const BADGE_Y_OFFSET: f64 = 2.0;
 
 thread_local! {
     // Set once in `main`; read by `render_windows`, which must be a plain `fn()` (no
@@ -68,22 +71,17 @@ thread_local! {
     // corner widgets like `CLOCK` survive redraws instead of being wiped along with them.
     // `pub(crate)` so hover_view.rs can find and un/highlight a specific icon by pid.
     pub(crate) static BUTTONS: RefCell<Vec<Retained<NSButton>>> = RefCell::new(Vec::new());
-    // The per-icon "how many windows" dot rows — same teardown/rebuild treatment as BUTTONS.
-    static DOT_LABELS: RefCell<Vec<Retained<NSTextField>>> = RefCell::new(Vec::new());
+    // The per-icon "has an open window" top bars — same teardown/rebuild treatment as BUTTONS.
+    static INDICATOR_BARS: RefCell<Vec<Retained<NSBox>>> = RefCell::new(Vec::new());
+    // The per-icon "multiple windows" plus badges — same teardown/rebuild treatment as
+    // BUTTONS. Two views per badge: a round colored backdrop and the "+" text drawn over it.
+    static BADGE_CIRCLES: RefCell<Vec<Retained<NSBox>>> = RefCell::new(Vec::new());
+    static BADGES: RefCell<Vec<Retained<NSTextField>>> = RefCell::new(Vec::new());
     // The per-icon hover tracking areas that trigger `HoverContentView::mouseEntered:` — same
     // teardown/rebuild treatment as BUTTONS, since they're keyed to the icons' frames, which
     // move whenever the model changes.
     static TRACKING_AREAS: RefCell<Vec<Retained<NSTrackingArea>>> = RefCell::new(Vec::new());
     static CLOCK: RefCell<Option<Retained<NSTextField>>> = const { RefCell::new(None) };
-}
-
-// Empty string for zero windows — the gap this leaves is what will let a future pinned-app
-// icon (no windows open) read as visually distinct from one that's actually running.
-fn dots_text(window_count: usize) -> String {
-    if window_count == 0 {
-        return String::new();
-    }
-    vec!["•"; window_count.min(MAX_DOTS)].join(" ")
 }
 
 fn clock_text() -> Retained<NSString> {
@@ -177,9 +175,19 @@ pub(crate) fn render_windows() {
                 button.removeFromSuperview();
             }
         });
-        DOT_LABELS.with(|d| {
-            for label in d.borrow_mut().drain(..) {
-                label.removeFromSuperview();
+        INDICATOR_BARS.with(|d| {
+            for bar in d.borrow_mut().drain(..) {
+                bar.removeFromSuperview();
+            }
+        });
+        BADGE_CIRCLES.with(|d| {
+            for circle in d.borrow_mut().drain(..) {
+                circle.removeFromSuperview();
+            }
+        });
+        BADGES.with(|d| {
+            for badge in d.borrow_mut().drain(..) {
+                badge.removeFromSuperview();
             }
         });
         TRACKING_AREAS.with(|t| {
@@ -189,20 +197,23 @@ pub(crate) fn render_windows() {
         });
 
         let button_width = if SHOW_TITLES { BUTTON_WIDTH } else { ICON_BUTTON_WIDTH };
-        let icon_height = BAR_HEIGHT - BUTTON_MARGIN * 2.0 - DOT_ROW_HEIGHT;
 
         let slots = taskbar::slots();
 
         let mut buttons = Vec::new();
-        let mut dot_labels = Vec::new();
+        let mut indicator_bars = Vec::new();
+        let mut badge_circles = Vec::new();
+        let mut badges = Vec::new();
         let mut tracking_areas = Vec::new();
         // Reserves one icon-width at the left edge for the permanent Applications button,
         // which `main()` creates once and never rebuilds here.
         for (i, slot) in slots.iter().enumerate() {
             let x = ICON_BUTTON_WIDTH + i as f64 * button_width;
+            // The full icon-plus-padding square — both the icon's home and the entire
+            // clickable/hoverable hit box, not just the icon's own visual bounds.
             let rect = NSRect::new(
-                NSPoint::new(x + BUTTON_MARGIN, BUTTON_MARGIN + DOT_ROW_HEIGHT),
-                NSSize::new(button_width - BUTTON_MARGIN * 2.0, icon_height),
+                NSPoint::new(x + BUTTON_MARGIN, BUTTON_MARGIN),
+                NSSize::new(button_width - BUTTON_MARGIN * 2.0, BAR_HEIGHT - BUTTON_MARGIN * 2.0),
             );
 
             let button = NSButton::initWithFrame(NSButton::alloc(mtm), rect);
@@ -277,22 +288,59 @@ pub(crate) fn render_windows() {
 
             buttons.push(button);
 
-            let dot_rect = NSRect::new(
-                NSPoint::new(x + BUTTON_MARGIN, BUTTON_MARGIN),
-                NSSize::new(button_width - BUTTON_MARGIN * 2.0, DOT_ROW_HEIGHT),
-            );
-            let dot_label = NSTextField::labelWithString(
-                &NSString::from_str(&dots_text(slot.windows.len())),
-                mtm,
-            );
-            dot_label.setFont(Some(&NSFont::systemFontOfSize(DOT_FONT_SIZE)));
-            dot_label.setAlignment(NSTextAlignment::Center);
-            dot_label.setFrame(dot_rect);
-            content_view.addSubview(&dot_label);
-            dot_labels.push(dot_label);
+            // Thin accent-colored bar along the icon's top edge — only for apps that
+            // actually have a window open, so a pinned-but-not-running app's icon reads as
+            // visually distinct (KDE's own "running indicator" convention).
+            if !slot.windows.is_empty() {
+                let indicator_rect = NSRect::new(
+                    NSPoint::new(x + BUTTON_MARGIN, BAR_HEIGHT - BUTTON_MARGIN - INDICATOR_HEIGHT),
+                    NSSize::new(button_width - BUTTON_MARGIN * 2.0, INDICATOR_HEIGHT),
+                );
+                let indicator_bar = NSBox::initWithFrame(NSBox::alloc(mtm), indicator_rect);
+                indicator_bar.setBoxType(NSBoxType::Custom);
+                indicator_bar.setBorderWidth(0.0);
+                indicator_bar.setCornerRadius(0.0);
+                indicator_bar.setFillColor(&NSColor::controlAccentColor());
+                content_view.addSubview(&indicator_bar);
+                indicator_bars.push(indicator_bar);
+            }
+
+            // Small blue "+" badge over the icon when there's more than one window to choose
+            // between (see hover_view.rs for the picker that opens on hover) — KDE's own
+            // convention for "this icon actually represents a group". Horizontally centered
+            // on the icon column; two views stacked at the same frame, a round colored
+            // backdrop plus the "+" text drawn over it, since NSTextField alone has no
+            // built-in way to paint a circle behind its glyph.
+            if slot.windows.len() > 1 {
+                let badge_rect = NSRect::new(
+                    NSPoint::new(
+                        x + (button_width - BADGE_SIZE) / 2.0,
+                        BUTTON_MARGIN + BADGE_Y_OFFSET,
+                    ),
+                    NSSize::new(BADGE_SIZE, BADGE_SIZE),
+                );
+
+                let badge_circle = NSBox::initWithFrame(NSBox::alloc(mtm), badge_rect);
+                badge_circle.setBoxType(NSBoxType::Custom);
+                badge_circle.setBorderWidth(0.0);
+                badge_circle.setCornerRadius(BADGE_SIZE / 2.0);
+                badge_circle.setFillColor(&NSColor::systemBlueColor());
+                content_view.addSubview(&badge_circle);
+                badge_circles.push(badge_circle);
+
+                let badge = NSTextField::labelWithString(&NSString::from_str("+"), mtm);
+                badge.setFont(Some(&NSFont::boldSystemFontOfSize(BADGE_FONT_SIZE)));
+                badge.setAlignment(NSTextAlignment::Center);
+                badge.setTextColor(Some(&NSColor::whiteColor()));
+                badge.setFrame(badge_rect);
+                content_view.addSubview(&badge);
+                badges.push(badge);
+            }
         }
         BUTTONS.with(|b| *b.borrow_mut() = buttons);
-        DOT_LABELS.with(|d| *d.borrow_mut() = dot_labels);
+        INDICATOR_BARS.with(|d| *d.borrow_mut() = indicator_bars);
+        BADGE_CIRCLES.with(|d| *d.borrow_mut() = badge_circles);
+        BADGES.with(|d| *d.borrow_mut() = badges);
         TRACKING_AREAS.with(|t| *t.borrow_mut() = tracking_areas);
 
         // An app that quit (or got unpinned) mid-hover won't get a real mouseExited (its
@@ -372,10 +420,10 @@ fn main() {
     // The Applications button — permanent, left edge, like CLOCK never torn down/rebuilt by
     // `render_windows`. Reserves its own icon-width slot via the offset in that function.
     let apps_rect = NSRect::new(
-        NSPoint::new(BUTTON_MARGIN, BUTTON_MARGIN + DOT_ROW_HEIGHT),
+        NSPoint::new(BUTTON_MARGIN, BUTTON_MARGIN),
         NSSize::new(
             ICON_BUTTON_WIDTH - BUTTON_MARGIN * 2.0,
-            BAR_HEIGHT - BUTTON_MARGIN * 2.0 - DOT_ROW_HEIGHT,
+            BAR_HEIGHT - BUTTON_MARGIN * 2.0,
         ),
     );
     let apps_button = NSButton::initWithFrame(NSButton::alloc(mtm), apps_rect);
