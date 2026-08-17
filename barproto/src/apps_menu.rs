@@ -8,7 +8,8 @@ use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSBackingStoreType, NSBorderType, NSButton,
     NSCellImagePosition, NSControlTextDidChangeNotification, NSFont, NSImage, NSImageScaling,
-    NSMainMenuWindowLevel, NSPanel, NSRunningApplication, NSScrollView, NSSearchField,
+    NSMainMenuWindowLevel, NSPanel, NSRunningApplication, NSScrollView, NSScrollerStyle,
+    NSSearchField,
     NSUserInterfaceItemIdentification, NSView, NSWindowCollectionBehavior,
     NSWindowDidResignKeyNotification, NSWindowStyleMask, NSWorkspace,
 };
@@ -26,7 +27,12 @@ const PANEL_WIDTH: f64 = 420.0;
 const PANEL_PADDING: f64 = 10.0;
 const SEARCH_HEIGHT: f64 = 28.0;
 const GRID_COLUMNS: usize = 5;
-const CELL_WIDTH: f64 = 80.0;
+// Reserved on the right of the grid for the vertical scrollbar — without it, the rightmost
+// column's cells (icon + title) sat right at the scroll view's edge and the scrollbar
+// (legacy style now, so it's always visible rather than a transient overlay) drew straight
+// over their titles.
+const SCROLLBAR_GUTTER: f64 = 14.0;
+const CELL_WIDTH: f64 = (PANEL_WIDTH - PANEL_PADDING * 2.0 - SCROLLBAR_GUTTER) / GRID_COLUMNS as f64;
 const CELL_HEIGHT: f64 = 82.0;
 const CELL_PADDING: f64 = 4.0;
 const CELL_FONT_SIZE: f64 = 11.0;
@@ -138,11 +144,15 @@ pub fn show(button: &NSButton) {
     scroll_view.setHasHorizontalScroller(false);
     scroll_view.setDrawsBackground(false);
     scroll_view.setBorderType(NSBorderType::NoBorder);
+    // Legacy (not overlay) so the scrollbar always occupies its own space rather than floating
+    // transiently over content — paired with `SCROLLBAR_GUTTER` above so that space is to the
+    // right of every column, not on top of the last one.
+    scroll_view.setScrollerStyle(NSScrollerStyle::Legacy);
 
     let grid_view = AppsGridView::new(mtm);
     grid_view.setFrame(NSRect::new(
         NSPoint::new(0.0, 0.0),
-        NSSize::new(scroll_rect.size.width, SCROLL_HEIGHT),
+        NSSize::new(scroll_rect.size.width - SCROLLBAR_GUTTER, SCROLL_HEIGHT),
     ));
     scroll_view.setDocumentView(Some(&grid_view));
     content_view.addSubview(&scroll_view);
