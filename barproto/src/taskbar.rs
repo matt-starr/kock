@@ -65,6 +65,27 @@ pub fn slots() -> Vec<Slot> {
     result
 }
 
+/// Whether this slot's app is the one the user is currently working in — frontmost, *and*
+/// with at least one window actually on screen. That second half matters: an app can stay
+/// frontmost with every window minimized (Spotify right after minimizing its only window), and
+/// in that state there's nothing on screen for the icon's highlight to correspond to, nor
+/// anything left for a click to minimize.
+///
+/// Deliberately re-read from `NSWorkspace` on each call rather than tracked in `model`: the
+/// frontmost app changes for reasons that have nothing to do with windows opening or closing
+/// (Cmd-Tab, clicking straight into another app), so there's no model event to hang it off,
+/// and this is a cheap non-blocking property read rather than AX IPC.
+pub fn is_active(slot: &Slot) -> bool {
+    if !slot.windows.iter().any(|w| !w.minimized) {
+        return false;
+    }
+    let frontmost = NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .and_then(|app| app.bundleIdentifier())
+        .map(|id| id.to_string());
+    frontmost.as_deref() == Some(slot.bundle_id.as_str())
+}
+
 pub fn app_url(bundle_id: &str) -> Option<Retained<NSURL>> {
     NSWorkspace::sharedWorkspace()
         .URLForApplicationWithBundleIdentifier(&NSString::from_str(bundle_id))

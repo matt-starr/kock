@@ -63,6 +63,12 @@ const BADGE_FONT_SIZE: f64 = 9.0;
 // Nudges the badge up off the icon square's bottom edge — purely a visual tweak, no layout
 // significance.
 const BADGE_Y_OFFSET: f64 = 2.0;
+// KDE-style "this is the app you're currently in" shading: a tinted rounded panel filling the
+// icon's whole hit box, drawn *behind* the button. Accent-tinted to match the running
+// indicator above it, but kept faint — it has to read as a background wash at a glance, not
+// compete with the icon sitting on top of it.
+const ACTIVE_SHADE_ALPHA: f64 = 0.25;
+const ACTIVE_SHADE_RADIUS: f64 = 6.0;
 
 thread_local! {
     // Set once in `main`; read by `render_windows`, which must be a plain `fn()` (no
@@ -82,6 +88,8 @@ thread_local! {
     pub(crate) static BUTTONS: RefCell<Vec<Retained<NSButton>>> = RefCell::new(Vec::new());
     // The per-icon "has an open window" top bars — same teardown/rebuild treatment as BUTTONS.
     static INDICATOR_BARS: RefCell<Vec<Retained<NSBox>>> = RefCell::new(Vec::new());
+    // The (at most one) active-app shading panel — same teardown/rebuild treatment as BUTTONS.
+    static ACTIVE_SHADES: RefCell<Vec<Retained<NSBox>>> = RefCell::new(Vec::new());
     // The per-icon "multiple windows" plus badges — same teardown/rebuild treatment as
     // BUTTONS. Two views per badge: a round colored backdrop and the "+" text drawn over it.
     static BADGE_CIRCLES: RefCell<Vec<Retained<NSBox>>> = RefCell::new(Vec::new());
@@ -198,6 +206,11 @@ pub(crate) fn render_windows() {
                 bar.removeFromSuperview();
             }
         });
+        ACTIVE_SHADES.with(|d| {
+            for shade in d.borrow_mut().drain(..) {
+                shade.removeFromSuperview();
+            }
+        });
         BADGE_CIRCLES.with(|d| {
             for circle in d.borrow_mut().drain(..) {
                 circle.removeFromSuperview();
@@ -220,6 +233,7 @@ pub(crate) fn render_windows() {
 
         let mut buttons = Vec::new();
         let mut indicator_bars = Vec::new();
+        let mut active_shades = Vec::new();
         let mut badge_circles = Vec::new();
         let mut badges = Vec::new();
         let mut tracking_areas = Vec::new();
@@ -284,6 +298,24 @@ pub(crate) fn render_windows() {
             }
             menu.addItem(&pin_item);
             unsafe { button.setMenu(Some(&menu)) };
+
+            // Added *before* the button, since `addSubview:` stacks front-to-back in call
+            // order and this has to sit behind the icon rather than over it. Only the icon's
+            // own hit box is shaded, not the full-height bar column, so the wash lines up with
+            // the thing it's marking. `taskbar::is_active` is also what `buttonClicked:` tests
+            // to decide between raise and minimize — one definition, so the shading always
+            // means "clicking this puts it away".
+            if taskbar::is_active(slot) {
+                let shade = NSBox::initWithFrame(NSBox::alloc(mtm), rect);
+                shade.setBoxType(NSBoxType::Custom);
+                shade.setBorderWidth(0.0);
+                shade.setCornerRadius(ACTIVE_SHADE_RADIUS);
+                shade.setFillColor(
+                    &NSColor::controlAccentColor().colorWithAlphaComponent(ACTIVE_SHADE_ALPHA),
+                );
+                content_view.addSubview(&shade);
+                active_shades.push(shade);
+            }
 
             content_view.addSubview(&button);
 
@@ -357,6 +389,7 @@ pub(crate) fn render_windows() {
         }
         BUTTONS.with(|b| *b.borrow_mut() = buttons);
         INDICATOR_BARS.with(|d| *d.borrow_mut() = indicator_bars);
+        ACTIVE_SHADES.with(|d| *d.borrow_mut() = active_shades);
         BADGE_CIRCLES.with(|d| *d.borrow_mut() = badge_circles);
         BADGES.with(|d| *d.borrow_mut() = badges);
         TRACKING_AREAS.with(|t| *t.borrow_mut() = tracking_areas);

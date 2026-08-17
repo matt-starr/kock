@@ -23,6 +23,12 @@ define_class!(
         // so a plain click raises that app's first window if it has one, or launches it if
         // not. There's no way yet to click straight to a *specific* window when there's more
         // than one open — that's what `raiseWindow:` (via the hover menu) is for.
+        //
+        // The one exception is the app you're already working in: raising what's already
+        // frontmost would be a click that visibly does nothing, so that case minimizes
+        // instead, KDE-style. `taskbar::is_active` is the same test that decides whether the
+        // icon draws its active shading, so the rule stays honest in both directions — a
+        // shaded icon is exactly the one a click will put away.
         #[unsafe(method(buttonClicked:))]
         fn button_clicked(&self, sender: &NSButton) {
             let Some(bundle_id) = sender.identifier() else {
@@ -30,6 +36,13 @@ define_class!(
             };
             let bundle_id = bundle_id.to_string();
             match crate::taskbar::slots().into_iter().find(|s| s.bundle_id == bundle_id) {
+                Some(slot) if crate::taskbar::is_active(&slot) => {
+                    // `is_active` already implies an on-screen window, so this app is running
+                    // and has a pid — the guard is just to avoid an unwrap.
+                    if let Some(pid) = slot.pid {
+                        crate::model::minimize_app(pid);
+                    }
+                }
                 Some(slot) if !slot.windows.is_empty() => {
                     crate::model::raise(slot.windows[0].window_id);
                 }

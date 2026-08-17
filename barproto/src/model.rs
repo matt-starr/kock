@@ -130,6 +130,24 @@ pub fn raise(window_id: u32) {
     });
 }
 
+/// Click-to-minimize, the other half of `raise` — KDE's "clicking the task you're already in
+/// puts it away" behaviour (see `button_target`). Minimizes every one of the app's real
+/// windows rather than just its frontmost one, matching what a taskbar icon actually stands
+/// for here: one grouped entry for the whole app, not a specific window. Same main-thread ->
+/// AX-queue hop as `raise`, for the same reason.
+pub fn minimize_app(pid: i32) {
+    run_on_ax_queue(move || {
+        for window in ax::windows_for_pid(pid) {
+            // Same filter the poll applies — no point (and some risk) in minimizing the
+            // phantom/desktop windows that never earn a taskbar entry in the first place.
+            if is_real_window(&ax::subrole(window)) {
+                ax::set_minimized(window, true);
+            }
+            ax::release_window(window);
+        }
+    });
+}
+
 /// Lets other modules (currently just `snap`) piggyback on the same serial AX queue as
 /// everything else here, rather than each owning a separate one — AX calls into the same
 /// target process from two different queues at once is exactly the kind of thing that's
