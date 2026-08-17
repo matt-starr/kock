@@ -1,13 +1,16 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
+use block2::RcBlock;
 use objc2::rc::Retained;
+use objc2::runtime::Bool;
 use objc2::AnyThread;
 use objc2_app_kit::{
-    NSApplicationActivationOptions, NSImage, NSRunningApplication, NSWorkspace,
-    NSWorkspaceOpenConfiguration,
+    NSApplicationActivationOptions, NSBitmapImageRep, NSCompositingOperation, NSGraphicsContext,
+    NSImage, NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration,
+    NSDeviceRGBColorSpace,
 };
-use objc2_foundation::{NSBundle, NSString, NSURL};
+use objc2_foundation::{NSBundle, NSPoint, NSRect, NSSize, NSString, NSURL};
 
 use crate::model::{self, WindowInfo};
 use crate::pins;
@@ -112,6 +115,13 @@ thread_local! {
     // enough not to be worth invalidating for; a restart picks it up.
     static BUNDLE_ICON_CACHE: RefCell<HashMap<String, Option<Retained<NSImage>>>> =
         RefCell::new(HashMap::new());
+    // The rasterize-and-measure pass behind `normalized_icon` is far too expensive to repeat
+    // for every slot on every render, so its result is memoized the same way — and this cache
+    // sits in front of the system-icon path too, which the one above doesn't cover. That does
+    // mean an app swapping its own Dock icon at runtime won't be picked up until a restart;
+    // the same trade the bundle cache already makes.
+    static NORMALIZED_ICON_CACHE: RefCell<HashMap<String, Retained<NSImage>>> =
+        RefCell::new(HashMap::new());
 }
 
 /// The app's own icon artwork, read straight out of its bundle rather than asked for from
@@ -193,6 +203,140 @@ fn drop_small_representations(image: &NSImage) {
     }
 }
 
+// How much of its square canvas a grid-conforming macOS app icon's artwork actually fills.
+// Apple's icon grid leaves roughly a tenth of each side transparent, and the icons that follow
+// it cluster tightly: Firefox, Slack and Obsidian all measure 83%, kitty 86%, Finder 88%.
+// Icons that ignore the grid and run edge to edge (Wireshark's is a full-bleed 100%) therefore
+// draw about a fifth larger than everything sitting beside them in an identical button frame.
+const ICON_CONTENT_FILL: f64 = 0.82;
+// Side of the square the measurement is rasterized into. Only needs to be big enough for the
+// content box to land within a percent or so of its true size, not to look like anything.
+const ICON_MEASURE_PIXELS: usize = 64;
+// Canvas of the rebuilt icon, in points — comfortably above the ~40pt the bar draws at, so the
+// downscale AppKit still does at draw time has pixels to work with on a Retina display.
+const NORMALIZED_ICON_SIZE: f64 = 128.0;
+
+/// Measures where an icon's actual artwork sits inside its canvas, by rasterizing it and
+/// finding the bounding box of everything that isn't fully transparent. Returns the box's
+/// longest side as a fraction of the canvas, plus its center — in AppKit's bottom-left origin
+/// coordinates, normalized to 0..1, so `normalized_icon` can place it without a second flip.
+///
+/// Rasterizing into a bitmap we describe ourselves (rather than asking the image for a
+/// representation) is what makes the pixel layout knowable: 8 bits/sample, 4 samples/pixel,
+/// non-planar, so alpha is reliably the last byte of each pixel.
+fn content_box(image: &NSImage) -> Option<(f64, f64, f64)> {
+    let side = ICON_MEASURE_PIXELS as isize;
+    let rep = unsafe {
+        NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+            NSBitmapImageRep::alloc(),
+            std::ptr::null_mut(),
+            side,
+            side,
+            8,
+            4,
+            true,
+            false,
+            unsafe { NSDeviceRGBColorSpace },
+            0,
+            0,
+        )
+    }?;
+
+    let context = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
+    NSGraphicsContext::saveGraphicsState_class();
+    NSGraphicsContext::setCurrentContext(Some(&context));
+    image.drawInRect_fromRect_operation_fraction(
+        NSRect::new(
+            NSPoint::new(0.0, 0.0),
+            NSSize::new(ICON_MEASURE_PIXELS as f64, ICON_MEASURE_PIXELS as f64),
+        ),
+        NSRect::ZERO,
+        NSCompositingOperation::Copy,
+        1.0,
+    );
+    NSGraphicsContext::restoreGraphicsState_class();
+
+    let data = rep.bitmapData();
+    if data.is_null() {
+        return None;
+    }
+    let bytes_per_row = rep.bytesPerRow() as usize;
+    let samples_per_pixel = rep.samplesPerPixel() as usize;
+    if samples_per_pixel == 0 {
+        return None;
+    }
+
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (usize::MAX, usize::MAX, 0usize, 0usize);
+    for y in 0..ICON_MEASURE_PIXELS {
+        for x in 0..ICON_MEASURE_PIXELS {
+            // SAFETY: `rep` owns a buffer of `bytes_per_row * height` bytes (it allocated its
+            // own, since `planes` was null), and this indexes strictly inside it. Alpha is the
+            // last sample of the pixel, per the non-planar RGBA layout requested above.
+            let alpha = unsafe {
+                *data.add(y * bytes_per_row + x * samples_per_pixel + (samples_per_pixel - 1))
+            };
+            if alpha > 0 {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if min_x == usize::MAX {
+        return None;
+    }
+
+    let canvas = ICON_MEASURE_PIXELS as f64;
+    let fill = ((max_x - min_x + 1).max(max_y - min_y + 1)) as f64 / canvas;
+    let center_x = (min_x + max_x + 1) as f64 / 2.0 / canvas;
+    // Bitmap rows run top-down while AppKit draws bottom-up, so this is the one axis that
+    // needs flipping — done here rather than at the draw site so callers only ever see
+    // AppKit's own convention.
+    let center_y = 1.0 - (min_y + max_y + 1) as f64 / 2.0 / canvas;
+    Some((fill, center_x, center_y))
+}
+
+/// Redraws an over-large icon into a canvas with the standard grid's transparent margin around
+/// it, so every icon on the bar presents artwork of the same size regardless of whether its
+/// author left room for that margin themselves.
+///
+/// Only ever shrinks. An icon whose artwork already sits *inside* the grid is left exactly as
+/// it is: under-filling is a deliberate choice for some icons (a narrow wordmark, a document
+/// glyph), and scaling those up to hit a quota would blow them up past what their author drew,
+/// which is a worse failure than the one this fixes.
+fn normalized_icon(image: Retained<NSImage>) -> Retained<NSImage> {
+    let Some((fill, center_x, center_y)) = content_box(&image) else {
+        return image;
+    };
+    if fill <= ICON_CONTENT_FILL {
+        return image;
+    }
+
+    let scale = ICON_CONTENT_FILL / fill;
+    let drawn = NORMALIZED_ICON_SIZE * scale;
+    // Positioned so the *content* box lands centered, not the canvas — an icon drawn
+    // off-center inside its own square keeps that offset rather than gaining a second one.
+    let origin = NSPoint::new(
+        NORMALIZED_ICON_SIZE / 2.0 - center_x * drawn,
+        NORMALIZED_ICON_SIZE / 2.0 - center_y * drawn,
+    );
+    let handler = RcBlock::new(move |_: NSRect| -> Bool {
+        image.drawInRect_fromRect_operation_fraction(
+            NSRect::new(origin, NSSize::new(drawn, drawn)),
+            NSRect::ZERO,
+            NSCompositingOperation::SourceOver,
+            1.0,
+        );
+        Bool::YES
+    });
+    NSImage::imageWithSize_flipped_drawingHandler(
+        NSSize::new(NORMALIZED_ICON_SIZE, NORMALIZED_ICON_SIZE),
+        false,
+        &handler,
+    )
+}
+
 fn cached_bundle_icon(bundle_id: &str) -> Option<Retained<NSImage>> {
     // `.cloned()` on the lookup, not `.flatten()`: a cached `None` ("this app has no legacy
     // icon to read") is a real answer to keep, not a cache miss to retry every render.
@@ -218,6 +362,20 @@ pub fn icon_for_bundle_id(bundle_id: &str) -> Option<Retained<NSImage>> {
 }
 
 fn icon_for_app(bundle_id: &str, pid: Option<i32>) -> Option<Retained<NSImage>> {
+    if let Some(cached) = NORMALIZED_ICON_CACHE.with(|c| c.borrow().get(bundle_id).cloned()) {
+        return Some(cached);
+    }
+    let icon = normalized_icon(raw_icon_for_app(bundle_id, pid)?);
+    // Only successes are cached, unlike `cached_bundle_icon`'s deliberate `None`s: a miss here
+    // isn't an answer about the app, it's a lookup that didn't work this time (a pid that just
+    // went away, say), and one of those shouldn't leave the icon permanently blank.
+    NORMALIZED_ICON_CACHE.with(|c| {
+        c.borrow_mut().insert(bundle_id.to_string(), icon.clone());
+    });
+    Some(icon)
+}
+
+fn raw_icon_for_app(bundle_id: &str, pid: Option<i32>) -> Option<Retained<NSImage>> {
     if let Some(icon) = cached_bundle_icon(bundle_id) {
         return Some(icon);
     }
