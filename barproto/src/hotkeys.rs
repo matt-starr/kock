@@ -9,8 +9,6 @@ use objc2_core_graphics::{
     CGEventTapPlacement, CGEventTapProxy, CGEventType,
 };
 
-use crate::taskbar;
-
 // Every modifier a `FlagsChanged` event can report — used to check "is Option the *only*
 // modifier currently held", not just "is Option held" (which would also fire for e.g.
 // Cmd+Option combos).
@@ -43,10 +41,10 @@ const DIGIT_KEYCODES: [(i64, u32); 9] = [
     (25, 9),
 ];
 
-/// Option+1 through Option+9 activate whichever app currently occupies that position in the
+/// Option+1 through Option+9 click whichever icon currently occupies that position in the
 /// taskbar (pinned apps first, in pin order, then running-but-unpinned apps) — position-
 /// based like Windows' own Win+1..9, not tied to a fixed app, so it stays correct as pins
-/// change.
+/// change. Literally a click, via `performClick` — see `activate_slot`.
 ///
 /// Uses a `CGEventTap`, not `NSEvent`'s global monitor: the monitor only *observes* events,
 /// it can't stop them reaching whatever app is focused, so Option+1..9 would still also type
@@ -148,13 +146,17 @@ fn open_apps_menu() {
     unsafe { button.performClick(None) };
 }
 
+/// Clicks the icon sitting at that position rather than re-deciding what the shortcut should
+/// do — same reasoning as `open_apps_menu` above, and the reason Option+N inherits every rule
+/// `buttonClicked:` has (raise, launch, and click-the-active-app-to-minimize) instead of
+/// drifting from them as one side gains behaviour the other doesn't.
+///
+/// Counting `BUTTONS` (what's rendered) rather than `taskbar::slots()` (what's current) also
+/// makes the shortcut agree with what the user is looking at when a poll cycle lands
+/// mid-keystroke: N always means the Nth icon on the bar.
 fn activate_slot(one_based_index: usize) {
-    let slots = taskbar::slots();
-    let Some(slot) = slots.get(one_based_index - 1) else {
+    let Some(button) = crate::BUTTONS.with(|b| b.borrow().get(one_based_index - 1).cloned()) else {
         return;
     };
-    match slot.windows.first() {
-        Some(window) => crate::model::raise(window.window_id),
-        None => taskbar::launch(&slot.bundle_id),
-    }
+    unsafe { button.performClick(None) };
 }
