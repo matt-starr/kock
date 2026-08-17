@@ -260,9 +260,12 @@ fn subscribe_resign_notifications(
     }
 }
 
+// Deliberately delegated rather than re-deriving the icon here: `taskbar` is where the
+// legacy-.icns-vs-system-icon decision lives (see `bundle_icon` there), and a second lookup
+// path in this file would silently reintroduce the white-plated icons here even after the bar
+// itself stopped drawing them.
 fn icon_for(bundle_id: &str) -> Option<Retained<NSImage>> {
-    let path = taskbar::app_url(bundle_id)?.path()?;
-    Some(NSWorkspace::sharedWorkspace().iconForFile(&path))
+    taskbar::icon_for_bundle_id(bundle_id)
 }
 
 fn make_cell(

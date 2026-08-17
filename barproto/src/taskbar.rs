@@ -1,11 +1,13 @@
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 use objc2::rc::Retained;
+use objc2::AnyThread;
 use objc2_app_kit::{
     NSApplicationActivationOptions, NSImage, NSRunningApplication, NSWorkspace,
     NSWorkspaceOpenConfiguration,
 };
-use objc2_foundation::{NSString, NSURL};
+use objc2_foundation::{NSBundle, NSString, NSURL};
 
 use crate::model::{self, WindowInfo};
 use crate::pins;
@@ -102,13 +104,132 @@ fn display_name(bundle_id: &str) -> String {
         .unwrap_or_else(|| bundle_id.to_string())
 }
 
+thread_local! {
+    // `bundle_icon` reads an .icns off disk, unlike the system icon lookups it sits in front
+    // of, which are already cached in-process — and `icon_for` runs for every slot on every
+    // render (~every 2s), on the main thread. Memoized per bundle id rather than repeated.
+    // An app's icon changing mid-session (an update landing while barproto is up) is rare
+    // enough not to be worth invalidating for; a restart picks it up.
+    static BUNDLE_ICON_CACHE: RefCell<HashMap<String, Option<Retained<NSImage>>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// The app's own icon artwork, read straight out of its bundle rather than asked for from
+/// `NSWorkspace`/`NSRunningApplication`.
+///
+/// Why bypass those: for a bundle that declares only a legacy `CFBundleIconFile` (an `.icns`)
+/// and has no asset-catalog icon, the system doesn't hand that artwork back as-is — it insets
+/// it and composites it onto a light rounded backing plate. Sitting next to apps that *do*
+/// ship an asset-catalog icon (`CFBundleIconName` + `Assets.car`), which come back untouched,
+/// that plate reads as a white border around the icon. Obsidian and Slack are both Electron
+/// apps shipping a legacy `.icns` only, which is exactly why they were the two that showed it;
+/// their `.icns` files themselves have no such border at any representation.
+///
+/// Deliberately scoped to only that legacy case: a bundle declaring `CFBundleIconName` gets
+/// `None` here and falls through to the system icon, which is authoritative for it. Reading
+/// such an app's `.icns` instead would risk drawing a stale icon it no longer uses (Firefox
+/// and Spotify both still carry one alongside their current asset-catalog icon).
+fn bundle_icon(bundle_id: &str) -> Option<Retained<NSImage>> {
+    let url = app_url(bundle_id)?;
+    let bundle = NSBundle::bundleWithURL(&url)?;
+    if bundle
+        .objectForInfoDictionaryKey(&NSString::from_str("CFBundleIconName"))
+        .is_some()
+    {
+        return None;
+    }
+
+    let name = bundle.objectForInfoDictionaryKey(&NSString::from_str("CFBundleIconFile"))?;
+    let name = name.downcast_ref::<NSString>()?.to_string();
+    // CFBundleIconFile is documented as carrying the `.icns` extension optionally, so it has
+    // to be stripped before being handed back as the extension argument below.
+    let stem = name.strip_suffix(".icns").unwrap_or(&name);
+    let url = bundle.URLForResource_withExtension(
+        Some(&NSString::from_str(stem)),
+        Some(&NSString::from_str("icns")),
+    )?;
+    let image = NSImage::initWithContentsOfURL(NSImage::alloc(), &url)?;
+    drop_small_representations(&image);
+    Some(image)
+}
+
+// The smallest icon size that reliably carries the standard macOS icon-grid padding — the
+// ~9% transparent margin that keeps an app icon from touching the edges of its square.
+const MIN_ICON_REPRESENTATION: isize = 128;
+
+/// Throws away an icns's 16px/32px representations so the bar always scales a large one down.
+///
+/// Those small representations are a legacy convention: they're hand-tuned for a size where
+/// the padding would cost too many pixels to be worth keeping, so they're drawn full-bleed
+/// instead. Obsidian's and Slack's are (0% and ~3% padding respectively, against ~9% at every
+/// size from 128px up). The bar draws icons around 40px, close enough to 32 that AppKit picks
+/// one of those full-bleed variants — which is why, with the backing plate gone, those two
+/// icons rendered visibly larger than their neighbours, edge to edge in the button while
+/// everything else sat inset.
+///
+/// Nothing here special-cases those two apps: any icon whose large representations are already
+/// consistently padded is unaffected, since dropping a small variant only changes which
+/// representation gets scaled, never the artwork.
+fn drop_small_representations(image: &NSImage) {
+    let representations = image.representations();
+    // The largest available representation is the floor — an icns with nothing at 128px or
+    // above must keep whatever it has rather than be stripped down to no representations at
+    // all, which would leave a blank icon.
+    let largest = representations
+        .iter()
+        .map(|rep| rep.pixelsWide())
+        .max()
+        .unwrap_or(0);
+    let threshold = MIN_ICON_REPRESENTATION.min(largest);
+
+    // Collected before removing any: `representations` isn't documented as handing back a
+    // detached copy, so removing mid-iteration risks mutating the very array being walked.
+    let doomed: Vec<_> = representations
+        .iter()
+        .filter(|rep| rep.pixelsWide() < threshold)
+        .collect();
+    for rep in doomed {
+        image.removeRepresentation(&rep);
+    }
+}
+
+fn cached_bundle_icon(bundle_id: &str) -> Option<Retained<NSImage>> {
+    // `.cloned()` on the lookup, not `.flatten()`: a cached `None` ("this app has no legacy
+    // icon to read") is a real answer to keep, not a cache miss to retry every render.
+    if let Some(cached) = BUNDLE_ICON_CACHE.with(|c| c.borrow().get(bundle_id).cloned()) {
+        return cached;
+    }
+    let icon = bundle_icon(bundle_id);
+    BUNDLE_ICON_CACHE.with(|c| {
+        c.borrow_mut().insert(bundle_id.to_string(), icon.clone());
+    });
+    icon
+}
+
 pub fn icon_for(slot: &Slot) -> Option<Retained<NSImage>> {
-    match slot.pid {
+    icon_for_app(&slot.bundle_id, slot.pid)
+}
+
+/// Same icon the taskbar would draw, for a bundle id alone — the Applications menu's grid has
+/// no `Slot` to hand over, but must not end up drawing a differently-sourced icon for the same
+/// app.
+pub fn icon_for_bundle_id(bundle_id: &str) -> Option<Retained<NSImage>> {
+    icon_for_app(bundle_id, None)
+}
+
+fn icon_for_app(bundle_id: &str, pid: Option<i32>) -> Option<Retained<NSImage>> {
+    if let Some(icon) = cached_bundle_icon(bundle_id) {
+        return Some(icon);
+    }
+    // Only reached for apps with a modern asset-catalog icon, which the system renders
+    // faithfully. A running one is asked directly, since an app can swap its own Dock icon at
+    // runtime and that live version is the truer answer.
+    match pid {
         Some(pid) => {
             NSRunningApplication::runningApplicationWithProcessIdentifier(pid).and_then(|a| a.icon())
         }
         None => {
-            let path = app_url(&slot.bundle_id)?.path()?;
+            let path = app_url(bundle_id)?.path()?;
             Some(NSWorkspace::sharedWorkspace().iconForFile(&path))
         }
     }
