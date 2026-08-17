@@ -71,16 +71,17 @@ define_class!(
             crate::apps_menu::show(sender);
         }
 
-        // Wired up per-item on the Applications menu (see apps_menu.rs) — same
-        // representedObject convention as `togglePin:` above.
-        #[unsafe(method(launchApp:))]
-        fn launch_app(&self, sender: &NSMenuItem) {
-            let Some(bundle_id) = sender.representedObject() else {
+        // Wired up per-cell on the Applications menu grid (see apps_menu.rs) — the bundle id
+        // travels via `identifier`, same convention as the taskbar icons themselves, since
+        // grid cells are plain `NSButton`s rather than `NSMenuItem`s. Closing the menu here
+        // (rather than leaving it to the next resign-key) is what makes picking an app feel
+        // immediate instead of leaving a now-irrelevant grid hanging open.
+        #[unsafe(method(launchGridApp:))]
+        fn launch_grid_app(&self, sender: &NSButton) {
+            let Some(bundle_id) = sender.identifier() else {
                 return;
             };
-            let Some(bundle_id) = bundle_id.downcast_ref::<NSString>() else {
-                return;
-            };
+            crate::apps_menu::close();
             crate::taskbar::launch(&bundle_id.to_string());
         }
     }

@@ -1,31 +1,320 @@
-use objc2::{sel, MainThreadMarker};
-use objc2_app_kit::{NSButton, NSMenu, NSMenuItem};
-use objc2_foundation::{NSPoint, NSString};
+use std::cell::RefCell;
+use std::ptr::NonNull;
 
-use crate::apps;
-use crate::BUTTON_TARGET;
+use block2::RcBlock;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{
+    NSBackingStoreType, NSBorderType, NSButton, NSCellImagePosition, NSControlTextDidChangeNotification,
+    NSFont, NSImage, NSImageScaling, NSMainMenuWindowLevel, NSPanel, NSScrollView, NSSearchField,
+    NSUserInterfaceItemIdentification, NSView, NSWindowCollectionBehavior,
+    NSWindowDidResignKeyNotification, NSWindowStyleMask, NSWorkspace,
+};
+use objc2_foundation::{
+    NSNotification, NSNotificationCenter, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+};
 
-/// Pops up a plain alphabetical list of every discovered app, positioned above the
-/// Applications button — a normal blocking menu is exactly right here (unlike the taskbar's
-/// hover preview), since this is a deliberate click, not a hover.
-pub fn show(button: &NSButton) {
-    let mtm = MainThreadMarker::new().expect("must run on the main thread");
-    let menu = NSMenu::new(mtm);
-    let target = BUTTON_TARGET.with(|t| t.borrow().clone());
+use crate::apps::{self, InstalledApp};
+use crate::{taskbar, BUTTON_TARGET};
 
-    for app in apps::installed_apps() {
-        let item = NSMenuItem::new(mtm);
-        item.setTitle(&NSString::from_str(&app.name));
+// KDE Kickoff-style: a search field pinned above a scrollable icon grid, instead of the flat
+// alphabetical `NSMenu` this replaces — that couldn't host a live-filtered grid at all (menu
+// items don't do arbitrary layout well, and embedding a text field in one is unreliable).
+const PANEL_WIDTH: f64 = 420.0;
+const PANEL_PADDING: f64 = 10.0;
+const SEARCH_HEIGHT: f64 = 28.0;
+const GRID_COLUMNS: usize = 5;
+const CELL_WIDTH: f64 = 80.0;
+const CELL_HEIGHT: f64 = 82.0;
+const CELL_PADDING: f64 = 4.0;
+const CELL_FONT_SIZE: f64 = 11.0;
+const VISIBLE_ROWS: usize = 4;
+const SCROLL_HEIGHT: f64 = CELL_HEIGHT * VISIBLE_ROWS as f64;
+const PANEL_HEIGHT: f64 = PANEL_PADDING * 3.0 + SEARCH_HEIGHT + SCROLL_HEIGHT;
+
+struct MenuState {
+    panel: Retained<NSPanel>,
+    grid_view: Retained<AppsGridView>,
+    scroll_view: Retained<NSScrollView>,
+    search_field: Retained<AppsSearchField>,
+    all_apps: Vec<InstalledApp>,
+    cell_buttons: RefCell<Vec<Retained<NSButton>>>,
+    // Both scoped to this exact panel/field instance (object-filtered on registration), so
+    // each `show()` needs its own pair removed in `close()` — unlike the process-lifetime
+    // observers elsewhere (screen params, workspace launch/terminate), these would otherwise
+    // leak one registration per menu open/close cycle.
+    search_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+    resign_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
+}
+
+thread_local! {
+    static MENU: RefCell<Option<MenuState>> = const { RefCell::new(None) };
+}
+
+pub fn is_open() -> bool {
+    MENU.with(|m| m.borrow().is_some())
+}
+
+pub fn close() {
+    if let Some(state) = MENU.with(|m| m.borrow_mut().take()) {
+        let center = NSNotificationCenter::defaultCenter();
         unsafe {
-            item.setRepresentedObject(Some(&NSString::from_str(&app.bundle_id)));
-            item.setAction(Some(sel!(launchApp:)));
+            center.removeObserver(state.search_observer.as_ref());
+            center.removeObserver(state.resign_observer.as_ref());
         }
-        if let Some(target) = &target {
-            unsafe { item.setTarget(Some(target)) };
-        }
-        menu.addItem(&item);
+        state.panel.orderOut(None);
+    }
+}
+
+/// A deliberate click on the permanent Applications button — same toggle convention as any
+/// other menu button (click again to dismiss) rather than requiring Escape or a stray click.
+pub fn show(button: &NSButton) {
+    if is_open() {
+        close();
+        return;
     }
 
-    let location = NSPoint::new(0.0, button.frame().size.height);
-    menu.popUpMenuPositioningItem_atLocation_inView(None, location, Some(button));
+    let mtm = MainThreadMarker::new().expect("must run on the main thread");
+    let Some(main_panel) = crate::PANEL.with(|p| p.borrow().clone()) else {
+        return;
+    };
+    let icon_frame_screen = main_panel.convertRectToScreen(button.frame());
+
+    let panel_frame = NSRect::new(
+        NSPoint::new(
+            icon_frame_screen.origin.x,
+            icon_frame_screen.origin.y + icon_frame_screen.size.height,
+        ),
+        NSSize::new(PANEL_WIDTH, PANEL_HEIGHT),
+    );
+
+    // Borderless but *not* `NonactivatingPanel` (unlike the main bar and the hover popup) —
+    // this one needs to actually become key so the search field can take keyboard input.
+    let style = NSWindowStyleMask::Borderless;
+    let panel: Retained<NSPanel> = NSPanel::initWithContentRect_styleMask_backing_defer(
+        NSPanel::alloc(mtm),
+        panel_frame,
+        style,
+        NSBackingStoreType::Buffered,
+        false,
+    );
+    panel.setLevel(NSMainMenuWindowLevel);
+    panel.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::Stationary
+            | NSWindowCollectionBehavior::IgnoresCycle
+            | NSWindowCollectionBehavior::FullScreenAuxiliary,
+    );
+    panel.setHidesOnDeactivate(false);
+    unsafe { panel.setReleasedWhenClosed(false) };
+
+    let content_view = NSView::initWithFrame(
+        NSView::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(PANEL_WIDTH, PANEL_HEIGHT)),
+    );
+    panel.setContentView(Some(&content_view));
+
+    let search_field = AppsSearchField::new(mtm);
+    search_field.setFrame(NSRect::new(
+        NSPoint::new(PANEL_PADDING, PANEL_HEIGHT - PANEL_PADDING - SEARCH_HEIGHT),
+        NSSize::new(PANEL_WIDTH - PANEL_PADDING * 2.0, SEARCH_HEIGHT),
+    ));
+    search_field.setPlaceholderString(Some(&NSString::from_str("Search apps…")));
+    content_view.addSubview(&search_field);
+
+    let scroll_rect = NSRect::new(
+        NSPoint::new(PANEL_PADDING, PANEL_PADDING),
+        NSSize::new(PANEL_WIDTH - PANEL_PADDING * 2.0, SCROLL_HEIGHT),
+    );
+    let scroll_view = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), scroll_rect);
+    scroll_view.setHasVerticalScroller(true);
+    scroll_view.setHasHorizontalScroller(false);
+    scroll_view.setDrawsBackground(false);
+    scroll_view.setBorderType(NSBorderType::NoBorder);
+
+    let grid_view = AppsGridView::new(mtm);
+    grid_view.setFrame(NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(scroll_rect.size.width, SCROLL_HEIGHT),
+    ));
+    scroll_view.setDocumentView(Some(&grid_view));
+    content_view.addSubview(&scroll_view);
+
+    panel.orderFrontRegardless();
+    panel.makeKeyWindow();
+    panel.makeFirstResponder(Some(&search_field));
+
+    let search_observer = subscribe_search_notifications(&search_field);
+    let resign_observer = subscribe_resign_notifications(&panel);
+
+    let state = MenuState {
+        panel,
+        grid_view,
+        scroll_view,
+        search_field,
+        all_apps: apps::installed_apps(),
+        cell_buttons: RefCell::new(Vec::new()),
+        search_observer,
+        resign_observer,
+    };
+    rebuild_grid(mtm, &state);
+
+    MENU.with(|m| *m.borrow_mut() = Some(state));
+}
+
+fn subscribe_search_notifications(
+    search_field: &AppsSearchField,
+) -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
+    let center = NSNotificationCenter::defaultCenter();
+    let block = RcBlock::new(move |_note: NonNull<NSNotification>| {
+        let mtm = MainThreadMarker::new().expect("must run on the main thread");
+        MENU.with(|m| {
+            if let Some(state) = m.borrow().as_ref() {
+                rebuild_grid(mtm, state);
+            }
+        });
+    });
+    unsafe {
+        center.addObserverForName_object_queue_usingBlock(
+            Some(NSControlTextDidChangeNotification),
+            Some(search_field),
+            None,
+            &block,
+        )
+    }
+}
+
+fn subscribe_resign_notifications(panel: &NSPanel) -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
+    let center = NSNotificationCenter::defaultCenter();
+    // Covers "clicked somewhere else entirely" — the menu's own buttons never trigger this,
+    // since clicking inside the still-key panel doesn't resign it.
+    let block = RcBlock::new(move |_note: NonNull<NSNotification>| {
+        close();
+    });
+    unsafe {
+        center.addObserverForName_object_queue_usingBlock(
+            Some(NSWindowDidResignKeyNotification),
+            Some(panel),
+            None,
+            &block,
+        )
+    }
+}
+
+fn icon_for(bundle_id: &str) -> Option<Retained<NSImage>> {
+    let path = taskbar::app_url(bundle_id)?.path()?;
+    Some(NSWorkspace::sharedWorkspace().iconForFile(&path))
+}
+
+fn make_cell(
+    mtm: MainThreadMarker,
+    app: &InstalledApp,
+    frame: NSRect,
+    target: Option<&Retained<crate::button_target::ButtonTarget>>,
+) -> Retained<NSButton> {
+    let button = NSButton::initWithFrame(NSButton::alloc(mtm), frame);
+    button.setBordered(false);
+    button.setImagePosition(NSCellImagePosition::ImageAbove);
+    button.setImageScaling(NSImageScaling::ScaleProportionallyDown);
+    button.setFont(Some(&NSFont::systemFontOfSize(CELL_FONT_SIZE)));
+    button.setTitle(&NSString::from_str(&app.name));
+    if let Some(icon) = icon_for(&app.bundle_id) {
+        button.setImage(Some(&icon));
+    }
+    button.setIdentifier(Some(&NSString::from_str(&app.bundle_id)));
+    if let Some(target) = target {
+        unsafe { button.setTarget(Some(target)) };
+        unsafe { button.setAction(Some(sel!(launchGridApp:))) };
+    }
+    button
+}
+
+fn rebuild_grid(mtm: MainThreadMarker, state: &MenuState) {
+    for button in state.cell_buttons.borrow_mut().drain(..) {
+        button.removeFromSuperview();
+    }
+
+    let query = state.search_field.stringValue().to_string().to_lowercase();
+    let filtered: Vec<&InstalledApp> = state
+        .all_apps
+        .iter()
+        .filter(|app| query.is_empty() || app.name.to_lowercase().contains(&query))
+        .collect();
+
+    let target = BUTTON_TARGET.with(|t| t.borrow().clone());
+    for (i, app) in filtered.iter().enumerate() {
+        let col = i % GRID_COLUMNS;
+        let row = i / GRID_COLUMNS;
+        let cell_rect = NSRect::new(
+            NSPoint::new(
+                col as f64 * CELL_WIDTH + CELL_PADDING,
+                row as f64 * CELL_HEIGHT + CELL_PADDING,
+            ),
+            NSSize::new(CELL_WIDTH - CELL_PADDING * 2.0, CELL_HEIGHT - CELL_PADDING * 2.0),
+        );
+        let button = make_cell(mtm, app, cell_rect, target.as_ref());
+        state.grid_view.addSubview(&button);
+        state.cell_buttons.borrow_mut().push(button);
+    }
+
+    let rows = filtered.len().div_ceil(GRID_COLUMNS).max(VISIBLE_ROWS);
+    let mut doc_frame = state.grid_view.frame();
+    doc_frame.size.height = rows as f64 * CELL_HEIGHT;
+    state.grid_view.setFrame(doc_frame);
+
+    let clip_view = state.scroll_view.contentView();
+    clip_view.scrollToPoint(NSPoint::new(0.0, 0.0));
+    state.scroll_view.reflectScrolledClipView(&clip_view);
+}
+
+define_class!(
+    // SAFETY: NSSearchField has no subclassing requirements beyond what's overridden here, and
+    // AppsSearchField doesn't implement Drop, so no `dealloc` override is needed.
+    #[unsafe(super(NSSearchField))]
+    #[name = "BarProtoAppsSearchField"]
+    struct AppsSearchField;
+
+    impl AppsSearchField {
+        // Escape, while the field is being edited, reaches the responder chain as
+        // `cancelOperation:` (standard `DefaultKeyBinding.dict` behavior) rather than a raw
+        // key event on this field itself — overriding it here is what lets Escape close the
+        // menu instead of just clearing the field or doing nothing.
+        #[unsafe(method(cancelOperation:))]
+        fn cancel_operation(&self, _sender: &AnyObject) {
+            close();
+        }
+    }
+);
+
+impl AppsSearchField {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+define_class!(
+    // SAFETY: NSView has no subclassing requirements beyond what's overridden here, and
+    // AppsGridView doesn't implement Drop, so no `dealloc` override is needed.
+    #[unsafe(super(NSView))]
+    #[name = "BarProtoAppsGridView"]
+    struct AppsGridView;
+
+    impl AppsGridView {
+        // Flipped so row 0 sits at the top of the scroll view and later rows grow downward —
+        // matches how the search results read, and means `rebuild_grid` never has to know the
+        // total document height up front to place a row correctly.
+        #[unsafe(method(isFlipped))]
+        fn is_flipped(&self) -> bool {
+            true
+        }
+    }
+);
+
+impl AppsGridView {
+    fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(());
+        unsafe { msg_send![super(this), init] }
+    }
 }
