@@ -91,6 +91,9 @@ thread_local! {
     // move whenever the model changes.
     static TRACKING_AREAS: RefCell<Vec<Retained<NSTrackingArea>>> = RefCell::new(Vec::new());
     static CLOCK: RefCell<Option<Retained<NSTextField>>> = const { RefCell::new(None) };
+    // Set once in `main`; read by `hotkeys.rs` so the Option-tap gesture can open the
+    // Applications menu positioned exactly like a real click on this same button.
+    pub(crate) static APPS_BUTTON: RefCell<Option<Retained<NSButton>>> = const { RefCell::new(None) };
 }
 
 fn clock_text() -> Retained<NSString> {
@@ -458,6 +461,7 @@ fn main() {
         unsafe { apps_button.setAction(Some(sel!(showApplicationsMenu:))) };
     }
     content_view.addSubview(&apps_button);
+    APPS_BUTTON.with(|b| *b.borrow_mut() = Some(apps_button.clone()));
 
     let clock_field = NSTextField::labelWithString(&clock_text(), mtm);
     clock_field.setFont(Some(&NSFont::systemFontOfSize(CLOCK_FONT_SIZE)));
