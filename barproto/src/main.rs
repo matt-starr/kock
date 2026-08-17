@@ -23,8 +23,8 @@ use objc2_app_kit::{
     NSUserInterfaceItemIdentification, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    NSDate, NSDateFormatter, NSDateFormatterStyle, NSNotification, NSNotificationCenter, NSPoint,
-    NSRect, NSSize, NSString,
+    NSData, NSDate, NSDateFormatter, NSDateFormatterStyle, NSNotification, NSNotificationCenter,
+    NSPoint, NSRect, NSSize, NSString,
 };
 
 use button_target::ButtonTarget;
@@ -43,6 +43,15 @@ const BUTTON_MARGIN: f64 = 2.0;
 const MAX_TITLE_CHARS: usize = 24;
 const CLOCK_WIDTH: f64 = 70.0;
 const CLOCK_FONT_SIZE: f64 = 15.0;
+
+// Baked into the binary rather than loaded from a Resources dir at runtime — bundle-barproto.sh
+// doesn't copy any resources into the .app, and embedding avoids needing to teach it to.
+const APPS_ICON_BYTES: &[u8] = include_bytes!("../kock.png");
+
+fn apps_icon() -> Option<Retained<NSImage>> {
+    let data = NSData::with_bytes(APPS_ICON_BYTES);
+    NSImage::initWithData(NSImage::alloc(), &data)
+}
 // KDE-style "has a window" indicator: a thin bar along the top edge of the icon, drawn over
 // the button rather than carved out of its height, so the icon itself stays full-height and
 // vertically centered.
@@ -436,11 +445,12 @@ fn main() {
     apps_button.setBordered(true);
     apps_button.setBezelStyle(NSBezelStyle::Toolbar);
     apps_button.setImagePosition(NSCellImagePosition::ImageOnly);
-    apps_button.setImageScaling(NSImageScaling::ScaleProportionallyDown);
-    if let Some(icon) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-        &NSString::from_str("square.grid.2x2"),
-        Some(&NSString::from_str("Applications")),
-    ) {
+    // `ScaleProportionallyDown` (used by the regular app icons) never scales *up* — fine for
+    // real app icons, which typically come as large source images, but `kock.png` is cropped
+    // tight to its content now, and without upscaling it rendered tiny inside the button's
+    // full icon-square frame. `UpOrDown` fills that frame either way, aspect preserved.
+    apps_button.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+    if let Some(icon) = apps_icon() {
         apps_button.setImage(Some(&icon));
     }
     if let Some(target) = &target {
