@@ -273,10 +273,12 @@ fn teardown_observer(pid: i32) {
 }
 
 // Every notification still means "something changed, re-poll soon" — the reconciliation poll
-// is what re-derives the window *list*. Move/resize is the one exception: correcting a
+// is what re-derives the window *list*. Move/resize/created are the exceptions: correcting a
 // window that now overlaps the bar (see `snap`) needs to happen right when it's dragged or
-// tiled there, not on the next up-to-2s poll tick, so that one case gets handled immediately
-// instead of waiting on the regular refresh.
+// tiled there, not on the next up-to-2s poll tick, so those cases get handled immediately
+// instead of waiting on the regular refresh. Created matters just as much as move/resize: an
+// app relaunching (e.g. Slack) can hand back a window already sized to fill the whole screen
+// from its last session, and that's never followed by a move/resize of its own.
 unsafe extern "C" fn ax_observer_callback(
     _observer: AXObserverRef,
     element: AXUIElementRef,
@@ -284,7 +286,10 @@ unsafe extern "C" fn ax_observer_callback(
     _refcon: *mut c_void,
 ) {
     let name = unsafe { CFString::wrap_under_get_rule(notification) }.to_string();
-    if name == kAXWindowMovedNotification || name == kAXWindowResizedNotification {
+    if name == kAXWindowMovedNotification
+        || name == kAXWindowResizedNotification
+        || name == kAXWindowCreatedNotification
+    {
         // `element` is only guaranteed valid for this callback's duration; `snap::maybe_correct`
         // retains it before this returns since the actual correction runs asynchronously on
         // the AX queue.
