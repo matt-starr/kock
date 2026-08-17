@@ -1,7 +1,7 @@
 use std::ffi::c_void;
 
 use accessibility_sys::{
-    kAXErrorNoValue, kAXErrorSuccess, kAXFrontmostAttribute, kAXMinimizedAttribute,
+    kAXErrorNoValue, kAXErrorSuccess, kAXMinimizedAttribute,
     kAXPositionAttribute, kAXRaiseAction, kAXSizeAttribute, kAXSubroleAttribute,
     kAXTitleAttribute, kAXValueTypeCGPoint, kAXValueTypeCGSize, kAXWindowsAttribute,
     AXError, AXUIElementCopyAttributeValue, AXUIElementCreateApplication,
@@ -13,6 +13,7 @@ use core_foundation::boolean::CFBoolean;
 use core_foundation::string::CFString;
 use core_foundation_sys::array::{CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef};
 use core_foundation_sys::base::{CFRelease, CFRetain, CFTypeRef};
+use objc2_app_kit::{NSApplicationActivationOptions, NSRunningApplication};
 use objc2_core_foundation::{CGPoint, CGSize};
 
 // Not in any public header — the one private API AeroSpace depends on, and it doesn't
@@ -100,6 +101,22 @@ pub fn minimized(window_element: AXUIElementRef) -> bool {
         .unwrap_or(false)
 }
 
+pub fn set_minimized(window_element: AXUIElementRef, minimized: bool) {
+    let attr = CFString::new(kAXMinimizedAttribute);
+    let value = if minimized {
+        CFBoolean::true_value()
+    } else {
+        CFBoolean::false_value()
+    };
+    unsafe {
+        AXUIElementSetAttributeValue(
+            window_element,
+            attr.as_concrete_TypeRef(),
+            value.as_concrete_TypeRef() as CFTypeRef,
+        )
+    };
+}
+
 // AXPosition/AXSize come back wrapped in an `AXValueRef` (a boxed CGPoint/CGSize), not a
 // plain number/string like the other attributes here — `AXValueGetValue` unpacks it into the
 // raw C struct. `CGPoint`/`CGSize` are `#[repr(C)]` with the same field layout Quartz expects,
@@ -144,27 +161,31 @@ pub fn set_frame(window_element: AXUIElementRef, position: CGPoint, size: CGSize
 // Blocking IPC into the target app, same as every other function in this module — callers
 // must run this on the AX serial queue, never the main thread.
 pub fn raise(pid: i32, window_id: u32) {
-    let app_element = unsafe { AXUIElementCreateApplication(pid) };
-    if app_element.is_null() {
-        return;
-    }
-
-    let attr = CFString::new(kAXFrontmostAttribute);
-    let value = CFBoolean::true_value();
-    unsafe {
-        AXUIElementSetAttributeValue(
-            app_element,
-            attr.as_concrete_TypeRef(),
-            value.as_concrete_TypeRef() as CFTypeRef,
-        )
-    };
-    unsafe { CFRelease(app_element as CFTypeRef) };
-
     for window in windows_for_pid(pid) {
         if self::window_id(window) == Some(window_id) {
+            // A minimized window doesn't reliably come to the front from `kAXRaiseAction`
+            // alone — it can deminiaturize back at whatever z-position it had when it was
+            // minimized, staying behind whatever's currently frontmost instead of on top of
+            // it. Explicitly deminiaturizing first, before raising, is what actually brings
+            // it forward.
+            if self::minimized(window) {
+                set_minimized(window, false);
+            }
             let action = CFString::new(kAXRaiseAction);
             unsafe { AXUIElementPerformAction(window, action.as_concrete_TypeRef()) };
         }
         release_window(window);
+    }
+
+    // Deliberately `NSRunningApplication::activateWithOptions`, not AX's own
+    // `kAXFrontmostAttribute` (the previous approach here) — that AX attribute is documented
+    // to request frontmost status, but empirically doesn't reliably re-order the app above
+    // whatever's currently frontmost, especially right after a window deminiaturizes. This is
+    // the same Cocoa-level activation call `taskbar::launch` uses for the already-running
+    // case, and it's what actually forces the app (and now-restored window) to the top. Run
+    // after raising/deminiaturizing the window above so it has something on-screen to become
+    // key when activation lands.
+    if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
+        app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
     }
 }

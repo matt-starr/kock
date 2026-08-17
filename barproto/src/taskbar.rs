@@ -1,7 +1,10 @@
 use std::collections::HashSet;
 
 use objc2::rc::Retained;
-use objc2_app_kit::{NSImage, NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration};
+use objc2_app_kit::{
+    NSApplicationActivationOptions, NSImage, NSRunningApplication, NSWorkspace,
+    NSWorkspaceOpenConfiguration,
+};
 use objc2_foundation::{NSString, NSURL};
 
 use crate::model::{self, WindowInfo};
@@ -90,9 +93,26 @@ pub fn icon_for(slot: &Slot) -> Option<Retained<NSImage>> {
     }
 }
 
-/// Launches a pinned app that isn't running — used when its icon is clicked with no windows
-/// open to raise instead.
+/// Used when an icon is clicked with no windows open — either a pinned app that isn't running
+/// yet, or one that is running but currently has zero windows (Spotify et al keep running with
+/// their window closed rather than quitting).
+///
+/// For the latter case, `openApplicationAtURL` alone isn't enough: against an already-running
+/// process it just sends the app a "reopen" Apple Event, and it's then up to that app's own
+/// reopen handler to actually bring itself frontmost — which isn't reliable (Spotify has been
+/// seen unhiding its window without raising it above whatever was already in front). Activating
+/// the running instance directly guarantees it, so that's tried first; `openApplicationAtURL`
+/// is the fallback for a genuinely fresh launch, which reliably ends up frontmost on its own.
 pub fn launch(bundle_id: &str) {
+    let running =
+        NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(bundle_id));
+    if running.count() > 0 {
+        for app in running.iter() {
+            app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
+        }
+        return;
+    }
+
     let Some(url) = app_url(bundle_id) else {
         return;
     };
