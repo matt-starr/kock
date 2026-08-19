@@ -385,6 +385,12 @@ fn poll_once() -> Vec<WindowInfo> {
         let bundle_id = app.bundleIdentifier().map(|s| s.to_string()).unwrap_or_default();
 
         for window in ax::windows_for_pid(pid) {
+            // Self-heals any window the notification-driven `snap::maybe_correct`/
+            // `snap::recheck_all` paths missed (e.g. a dropped AX notification, or a window
+            // already mistiled before barproto last started) — this poll already touches
+            // every window every `POLL_INTERVAL`, so piggybacking the correction here means
+            // nothing can stay stuck under the bar for longer than one poll tick.
+            snap::correct(window);
             if let Some(window_id) = ax::window_id(window) {
                 let subrole = ax::subrole(window);
                 if is_real_window(&subrole) {

@@ -150,11 +150,13 @@ fn bar_frame(mtm: MainThreadMarker) -> NSRect {
     )
 }
 
-// Re-applies the current main screen's frame to the panel and clock. Called once at startup
-// and again on every `NSApplicationDidChangeScreenParametersNotification` — without this, the
-// panel keeps whatever size/position it had at launch, so connecting/disconnecting a monitor
-// (or just switching which display is "main") leaves it sized for a screen that's no longer
-// the one it's sitting on.
+// Re-applies the current main screen's frame to the panel and clock. Called on every
+// `NSApplicationDidChangeScreenParametersNotification` (not at startup — `main()` sets the
+// panel/clock frames directly while building them, then does its own explicit
+// `snap::recheck_all()` once `model::start` exists to run it on) — without this, the panel
+// keeps whatever size/position it had at launch, so connecting/disconnecting a monitor (or
+// just switching which display is "main") leaves it sized for a screen that's no longer the
+// one it's sitting on.
 fn relayout() {
     let mtm = MainThreadMarker::new().expect("must run on the main thread");
     let frame = bar_frame(mtm);
@@ -587,6 +589,13 @@ fn main() {
     subscribe_screen_notifications();
     hotkeys::install();
     model::start(render_windows);
+    // Catches any window that was already mistiled under the bar before barproto started
+    // (or was last restarted) — nothing else would ever correct it, since the periodic poll's
+    // own self-heal (see `snap::correct`'s call site in `model.rs`) only runs from here on,
+    // and the notification-driven paths only fire on a future move/resize/screen-change, not
+    // for a window that's already been sitting still. Must come after `model::start`: it
+    // dispatches onto the AX queue that call sets up, and no-ops silently if run before it.
+    snap::recheck_all();
 
     app.run();
 }

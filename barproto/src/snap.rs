@@ -78,7 +78,11 @@ fn on_main_display(position: CGPoint, size: CGSize) -> bool {
         && center_y <= main_bounds.origin.y + main_bounds.size.height
 }
 
-fn correct(element: AXUIElementRef) {
+// `pub(crate)` so `model.rs`'s poll can run this on every window it already has an element
+// handle for, rather than `recheck_all` doing a second, separate full AX enumeration every
+// cycle — see the call site in `poll_once` for why this is the periodic self-heal and
+// `recheck_all`/`maybe_correct` are just the "don't wait for the next poll tick" fast paths.
+pub(crate) fn correct(element: AXUIElementRef) {
     let Some((position, size)) = ax::frame(element) else {
         return;
     };
