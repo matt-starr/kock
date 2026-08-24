@@ -3,7 +3,8 @@ use std::ffi::c_void;
 use std::ptr::NonNull;
 
 use dispatch2::DispatchQueue;
-use objc2_core_foundation::{kCFRunLoopDefaultMode, CFMachPort, CFRunLoop};
+use objc2::rc::autoreleasepool;
+use objc2_core_foundation::{kCFRunLoopDefaultMode, CFMachPort, CFRetained, CFRunLoop};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventTapOptions,
     CGEventTapPlacement, CGEventTapProxy, CGEventType,
@@ -24,6 +25,13 @@ thread_local! {
     // only modifier held, cleared by any other key/modifier joining in, and consumed (checked
     // then reset) the moment every modifier lets go.
     static OPTION_TAP_CANDIDATE: RefCell<bool> = const { RefCell::new(false) };
+
+    // The tap's own port, kept alive for the lifetime of the tap thread. Held here rather
+    // than leaked with `mem::forget` specifically so `tap_callback` can reach back and
+    // re-arm the tap after the window server disables it — see the disable branch there.
+    // Only ever touched from the tap thread, which is where both `run_tap_loop` and every
+    // callback invocation run.
+    static TAP: RefCell<Option<CFRetained<CFMachPort>>> = const { RefCell::new(None) };
 }
 
 // Virtual keycodes for the physical "1".."9" row — layout-position-based like Windows' own
@@ -53,7 +61,27 @@ const DIGIT_KEYCODES: [(i64, u32); 9] = [
 /// suppresses that. Same permission this project already relies on for the AX side
 /// (`AXIsProcessTrusted`) gates event taps too, so this doesn't need a separate grant beyond
 /// Accessibility.
+///
+/// The tap gets a dedicated thread with its own run loop rather than sharing the main one.
+/// An active tap whose callback doesn't return within roughly a second is torn down by the
+/// window server, and the main run loop is also the thread that rebuilds the bar, loads app
+/// icons and scans `/Applications` for the apps menu — any one of which can outlast that
+/// deadline, as can a wake from sleep. Off here, none of that work can starve the callback.
+/// The callback already hops to the main queue before touching AppKit or taskbar state
+/// (`activate_slot`, `open_apps_menu`), so which thread it fires on changes nothing about
+/// the handlers themselves.
 pub fn install() {
+    // Failing to install the hotkeys leaves the bar itself perfectly usable, so — same
+    // posture as the missing-tap case inside `run_tap_loop` — this stays quiet rather than
+    // taking the process down.
+    let _ = std::thread::Builder::new()
+        .name("barproto-hotkeys".to_owned())
+        .spawn(run_tap_loop);
+}
+
+/// Owns the tap for the life of the process: creates it, pumps its run loop, and never
+/// returns.
+fn run_tap_loop() {
     let mask: u64 = (1 << CGEventType::KeyDown.0) | (1 << CGEventType::FlagsChanged.0);
     let tap = unsafe {
         CGEvent::tap_create(
@@ -69,16 +97,21 @@ pub fn install() {
         return;
     };
 
-    if let Some(source) = CFMachPort::new_run_loop_source(None, Some(&tap), 0) {
-        if let Some(run_loop) = CFRunLoop::current() {
-            run_loop.add_source(Some(&source), unsafe { kCFRunLoopDefaultMode });
-        }
-    }
+    // Bail rather than fall through to `CFRunLoop::run` if either of these fails: with no
+    // source attached the run loop has nothing to wait on, so it would return immediately
+    // and drop the tap on the way out of this function — a silently dead tap that still
+    // shows up as installed.
+    let Some(source) = CFMachPort::new_run_loop_source(None, Some(&tap), 0) else {
+        return;
+    };
+    let Some(run_loop) = CFRunLoop::current() else {
+        return;
+    };
+    run_loop.add_source(Some(&source), unsafe { kCFRunLoopDefaultMode });
     CGEvent::tap_enable(&tap, true);
+    TAP.with(|t| *t.borrow_mut() = Some(tap));
 
-    // Leaked deliberately, same as every other long-lived observer/monitor in this codebase:
-    // barproto runs for the process lifetime and never removes this tap.
-    std::mem::forget(tap);
+    CFRunLoop::run();
 }
 
 unsafe extern "C-unwind" fn tap_callback(
@@ -87,6 +120,34 @@ unsafe extern "C-unwind" fn tap_callback(
     event: NonNull<CGEvent>,
     _user_info: *mut c_void,
 ) -> *mut CGEvent {
+    // This thread has no AppKit event loop draining a pool for it the way the main thread
+    // does, so it brings its own — otherwise anything that autoreleases down in here would
+    // have nowhere to go.
+    autoreleasepool(|_| handle_event(event_type, event))
+}
+
+fn handle_event(event_type: CGEventType, event: NonNull<CGEvent>) -> *mut CGEvent {
+    // Delivered regardless of the event mask, and once one arrives it is delivered *instead
+    // of* every subsequent keystroke: a disabled tap is permanently deaf, so without this
+    // branch both gestures silently stop working until barproto is restarted. Timeouts are
+    // the common case (see the deadline discussion on `install`); `TapDisabledByUserInput`
+    // is the window server dropping the tap for its own reasons. Either way the answer is
+    // the same — turn it back on.
+    if event_type == CGEventType::TapDisabledByTimeout
+        || event_type == CGEventType::TapDisabledByUserInput
+    {
+        TAP.with(|t| {
+            if let Some(tap) = t.borrow().as_ref() {
+                CGEvent::tap_enable(tap, true);
+            }
+        });
+        // Whatever the keyboard did while the tap was deaf is unknowable, and a missed
+        // Option release would leave the gesture armed — so the next unrelated modifier
+        // release, minutes later, would pop the apps menu open out of nowhere.
+        OPTION_TAP_CANDIDATE.with(|c| *c.borrow_mut() = false);
+        return event.as_ptr();
+    }
+
     let cg_event = unsafe { event.as_ref() };
     let flags = CGEvent::flags(Some(cg_event));
 
@@ -102,7 +163,7 @@ unsafe extern "C-unwind" fn tap_callback(
 
         let keycode = CGEvent::integer_value_field(Some(cg_event), CGEventField::KeyboardEventKeycode);
         if let Some(&(_, digit)) = DIGIT_KEYCODES.iter().find(|&&(kc, _)| kc == keycode) {
-            // However this callback ends up being invoked, hop onto the main thread before
+            // This callback runs on the tap thread, so hop onto the main thread before
             // touching AppKit/taskbar state — same discipline as everywhere else in this
             // codebase.
             DispatchQueue::main().exec_async(move || activate_slot(digit as usize));
