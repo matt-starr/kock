@@ -19,6 +19,12 @@ use crate::pins;
 /// windows) or a running app (pinned or not) with its windows attached — see `slots` for how
 /// the two get merged into a single ordered list.
 pub struct Slot {
+    /// This icon's identity, unique across the whole bar — unlike `bundle_id`, which isn't:
+    /// the same app can be running twice (two Firefox profiles, say), and each instance earns
+    /// its own icon. Carried on the button's `identifier`, and what every click/hover path
+    /// resolves back through (`slot_for_key`) to reach this exact slot rather than whichever
+    /// sibling happened to come first.
+    pub key: String,
     pub bundle_id: String,
     pub app_name: String,
     pub pid: Option<i32>,
@@ -26,26 +32,54 @@ pub struct Slot {
     pub pinned: bool,
 }
 
+/// A pid is what actually distinguishes two instances of one app, so it's what makes the key
+/// unique. A pinned app that isn't running has no pid and can only ever have the one icon, so
+/// its bare bundle id is already unique — and staying stable across that app's relaunches is
+/// worth more there than a uniformly-shaped key.
+fn slot_key(bundle_id: &str, pid: Option<i32>) -> String {
+    match pid {
+        Some(pid) => format!("{bundle_id}#{pid}"),
+        None => bundle_id.to_string(),
+    }
+}
+
 /// Pinned apps first, in the exact order they were pinned (per Matt's "no matter what" —
 /// this never reorders itself based on launch order, focus, or anything else), followed by
-/// whatever's running but not pinned, in `current_grouped`'s existing stable order.
+/// whatever's running without a pin of its own to sit under, in `current_grouped`'s existing
+/// stable order.
+///
+/// Claiming is tracked per *pid*, not per bundle id: a pin is one icon's worth of reservation,
+/// so a second instance of an already-pinned app isn't swallowed by it — it falls through to
+/// the second pass and gets its own icon, exactly like an unpinned app would.
 pub fn slots() -> Vec<Slot> {
     let groups = model::current_grouped();
     let pinned_ids = pins::pinned();
-    let mut used = HashSet::with_capacity(pinned_ids.len());
+    let mut claimed: HashSet<i32> = HashSet::with_capacity(pinned_ids.len());
     let mut result = Vec::with_capacity(groups.len().max(pinned_ids.len()));
 
     for bundle_id in &pinned_ids {
-        used.insert(bundle_id.clone());
-        match groups.iter().find(|g| &g.bundle_id == bundle_id) {
-            Some(group) => result.push(Slot {
-                bundle_id: bundle_id.clone(),
-                app_name: group.app_name.clone(),
-                pid: Some(group.pid),
-                windows: group.windows.clone(),
-                pinned: true,
-            }),
+        // Lowest pid, rather than the first matching group, so which of two instances sits in
+        // the pinned position is decided by launch order and nothing else. Group order tracks
+        // window order, which shuffles when an instance closes and reopens its last window —
+        // enough to make the two icons swap places, and with them their Option+N positions.
+        let group = groups
+            .iter()
+            .filter(|g| &g.bundle_id == bundle_id && !claimed.contains(&g.pid))
+            .min_by_key(|g| g.pid);
+        match group {
+            Some(group) => {
+                claimed.insert(group.pid);
+                result.push(Slot {
+                    key: slot_key(bundle_id, Some(group.pid)),
+                    bundle_id: bundle_id.clone(),
+                    app_name: group.app_name.clone(),
+                    pid: Some(group.pid),
+                    windows: group.windows.clone(),
+                    pinned: true,
+                });
+            }
             None => result.push(Slot {
+                key: slot_key(bundle_id, None),
                 bundle_id: bundle_id.clone(),
                 app_name: display_name(bundle_id),
                 pid: None,
@@ -56,18 +90,37 @@ pub fn slots() -> Vec<Slot> {
     }
 
     for group in groups {
-        if !used.contains(&group.bundle_id) {
+        if !claimed.contains(&group.pid) {
             result.push(Slot {
-                bundle_id: group.bundle_id.clone(),
-                app_name: group.app_name.clone(),
-                pid: Some(group.pid),
+                key: slot_key(&group.bundle_id, Some(group.pid)),
+                // Read from the pin list rather than hardcoded false: this pass now also
+                // carries the *extra* instances of pinned apps, and `pinned` is what labels
+                // the right-click item Pin vs Unpin. Calling those unpinned would print "Pin"
+                // on an icon whose app is already pinned, where a click would unpin it.
+                pinned: pins::is_pinned(&group.bundle_id),
+                bundle_id: group.bundle_id,
+                app_name: group.app_name,
                 windows: group.windows,
-                pinned: false,
+                pid: Some(group.pid),
             });
         }
     }
 
     result
+}
+
+/// Resolves a button's `identifier` back to the slot it was rendered from. Returns `None` if
+/// that icon is gone from the current model — a click landing after the app quit, say.
+pub fn slot_for_key(key: &str) -> Option<Slot> {
+    slots().into_iter().find(|s| s.key == key)
+}
+
+/// For callers that only ever have a bundle id to go on — currently just the Applications
+/// menu's grid, whose cells stand for installed apps, not for specific running instances. With
+/// an app running twice this picks whichever instance sits leftmost on the bar; the grid is a
+/// launcher, so "bring this app forward" is the whole of what it promises.
+pub fn slot_for_bundle_id(bundle_id: &str) -> Option<Slot> {
+    slots().into_iter().find(|s| s.bundle_id == bundle_id)
 }
 
 /// Whether this slot's app is the one the user is currently working in — frontmost, *and*
@@ -80,15 +133,23 @@ pub fn slots() -> Vec<Slot> {
 /// frontmost app changes for reasons that have nothing to do with windows opening or closing
 /// (Cmd-Tab, clicking straight into another app), so there's no model event to hang it off,
 /// and this is a cheap non-blocking property read rather than AX IPC.
+///
+/// Compared by pid, not bundle id: with the same app running twice, only one of its two icons
+/// is the instance the user is actually in, and a bundle-id test would shade both — and, since
+/// this same test decides raise-vs-minimize, would also have a click on the idle one minimize
+/// it instead of raising it.
 pub fn is_active(slot: &Slot) -> bool {
     if !slot.windows.iter().any(|w| !w.minimized) {
         return false;
     }
+    // An on-screen window implies a running instance, so this is only guarding an unwrap.
+    let Some(pid) = slot.pid else {
+        return false;
+    };
     let frontmost = NSWorkspace::sharedWorkspace()
         .frontmostApplication()
-        .and_then(|app| app.bundleIdentifier())
-        .map(|id| id.to_string());
-    frontmost.as_deref() == Some(slot.bundle_id.as_str())
+        .map(|app| app.processIdentifier());
+    frontmost == Some(pid)
 }
 
 pub fn app_url(bundle_id: &str) -> Option<Retained<NSURL>> {
@@ -405,7 +466,14 @@ fn raw_icon_for_app(bundle_id: &str, pid: Option<i32>) -> Option<Retained<NSImag
 /// has been seen unhiding its window without raising it above whatever was already in front),
 /// so activating the running instance directly, every time, is what actually guarantees it ends
 /// up frontmost.
-pub fn launch(bundle_id: &str) {
+///
+/// `pid` names the one instance being clicked, where the caller knows it (a taskbar icon always
+/// does; the Applications grid never does, and passes `None`). It only narrows the activation
+/// half: `NSWorkspace` offers no way to aim the reopen event at a specific process, so a
+/// zero-window instance of an app running twice may still have its window recreated by whichever
+/// of the two the system hands the event to. Narrowing activation is what stops the click
+/// raising the sibling instance the user didn't click, which is the visible half of the problem.
+pub fn launch(bundle_id: &str, pid: Option<i32>) {
     let Some(url) = app_url(bundle_id) else {
         return;
     };
@@ -416,9 +484,22 @@ pub fn launch(bundle_id: &str) {
         None,
     );
 
-    let running =
-        NSRunningApplication::runningApplicationsWithBundleIdentifier(&NSString::from_str(bundle_id));
-    for app in running.iter() {
-        app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
+    match pid {
+        Some(pid) => {
+            if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
+                app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
+            }
+        }
+        // No specific instance in mind — either the app isn't running at all (nothing to
+        // activate, and this loop is empty), or the caller genuinely means "the app", so every
+        // instance is a fair target.
+        None => {
+            let running = NSRunningApplication::runningApplicationsWithBundleIdentifier(
+                &NSString::from_str(bundle_id),
+            );
+            for app in running.iter() {
+                app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
+            }
+        }
     }
 }

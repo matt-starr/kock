@@ -312,11 +312,11 @@ pub(crate) fn render_windows() {
             let titles: Vec<&str> = slot.windows.iter().map(|w| w.title.as_str()).collect();
             button.setToolTip(Some(&NSString::from_str(&titles.join("\n"))));
 
-            // The bundle id, not a pid or CGWindowID — icons are grouped by app now (and a
-            // pinned app might not even be running, so it might not have a pid at all), so
-            // `buttonClicked:` and the hover menu in hover_view.rs both need a key that
-            // survives across relaunches to resolve back to the right slot.
-            button.setIdentifier(Some(&NSString::from_str(&slot.bundle_id)));
+            // The slot's key, not a bundle id or CGWindowID — icons are grouped per running
+            // instance, and the same app can be running twice (two Firefox profiles, say), so
+            // `buttonClicked:` and the hover menu in hover_view.rs need something that tells
+            // those two icons apart while still resolving a not-yet-running pinned app.
+            button.setIdentifier(Some(&NSString::from_str(&slot.key)));
             let target = BUTTON_TARGET.with(|t| t.borrow().clone());
             if let Some(target) = &target {
                 unsafe { button.setTarget(Some(target)) };
@@ -354,7 +354,7 @@ pub(crate) fn render_windows() {
             // Seeding `hidden` from `is_hovered` is what stops the wash blinking off whenever
             // a poll rebuilds the buttons mid-hover.
             let hover_shade = shade_box(mtm, rect, HOVER_SHADE_ALPHA);
-            hover_shade.setHidden(!hover_view::is_hovered(&slot.bundle_id));
+            hover_shade.setHidden(!hover_view::is_hovered(&slot.key));
             content_view.addSubview(&hover_shade);
             hover_shades.push(hover_shade);
 
@@ -440,8 +440,8 @@ pub(crate) fn render_windows() {
         // button and tracking area were just torn down above, not crossed by an actual
         // pointer movement), so hover state needs to be reconciled against reality here
         // rather than left to AppKit.
-        let bundle_ids: Vec<String> = slots.iter().map(|s| s.bundle_id.clone()).collect();
-        hover_view::reconcile(&bundle_ids);
+        let slot_keys: Vec<String> = slots.iter().map(|s| s.key.clone()).collect();
+        hover_view::reconcile(&slot_keys);
 
         // `addSubview:` on a view already in the hierarchy just reorders it to the front
         // rather than adding a duplicate, so this keeps the clock above the window buttons

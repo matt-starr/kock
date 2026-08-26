@@ -18,11 +18,12 @@ define_class!(
         // click reads its own context back from the sender rather than from any state held
         // here.
         //
-        // The icon's identifier holds the app's bundle id (icons are grouped by app, and a
-        // pinned app might not even be running — a pid wouldn't survive that or a relaunch),
-        // so a plain click raises that app's first window if it has one, or launches it if
-        // not. There's no way yet to click straight to a *specific* window when there's more
-        // than one open — that's what `raiseWindow:` (via the hover menu) is for.
+        // The icon's identifier holds its `Slot::key` — bundle id plus pid, so two instances of
+        // one app (two Firefox profiles, say) resolve to their own icon rather than both
+        // landing on whichever came first. A plain click raises that instance's first window if
+        // it has one, or launches/reopens it if not. There's no way yet to click straight to a
+        // *specific* window when there's more than one open — that's what `raiseWindow:` (via
+        // the hover menu) is for.
         //
         // The one exception is the app you're already working in: raising what's already
         // frontmost would be a click that visibly does nothing, so that case minimizes
@@ -31,11 +32,10 @@ define_class!(
         // shaded icon is exactly the one a click will put away.
         #[unsafe(method(buttonClicked:))]
         fn button_clicked(&self, sender: &NSButton) {
-            let Some(bundle_id) = sender.identifier() else {
+            let Some(key) = sender.identifier() else {
                 return;
             };
-            let bundle_id = bundle_id.to_string();
-            match crate::taskbar::slots().into_iter().find(|s| s.bundle_id == bundle_id) {
+            match crate::taskbar::slot_for_key(&key.to_string()) {
                 Some(slot) if crate::taskbar::is_active(&slot) => {
                     // `is_active` already implies an on-screen window, so this app is running
                     // and has a pid — the guard is just to avoid an unwrap.
@@ -46,7 +46,12 @@ define_class!(
                 Some(slot) if !slot.windows.is_empty() => {
                     crate::model::raise(slot.windows[0].window_id);
                 }
-                _ => crate::taskbar::launch(&bundle_id),
+                Some(slot) => crate::taskbar::launch(&slot.bundle_id, slot.pid),
+                // The icon this click came from is no longer in the model — the app quit
+                // between the render and the click. Deliberately nothing rather than falling
+                // back to a launch: the key names an instance that's gone, and relaunching the
+                // app isn't what a click on a stale icon asked for.
+                None => {}
             }
         }
 
@@ -66,6 +71,12 @@ define_class!(
         // those belong to the icon button, not this menu item. Re-rendering immediately
         // rather than waiting for the next poll is what makes the pin state change feel like
         // it actually did something.
+        //
+        // A bundle id here even though the button itself carries a per-instance key: pins
+        // persist across relaunches, so they can only ever name an app, never one of its
+        // processes. With an app running twice, both its icons' menus therefore toggle the same
+        // single pin — which is why `Slot::pinned` is read from the pin list rather than from
+        // which pass built the slot, so both read "Unpin" together.
         #[unsafe(method(togglePin:))]
         fn toggle_pin(&self, sender: &NSMenuItem) {
             let Some(bundle_id) = sender.representedObject() else {
@@ -94,6 +105,10 @@ define_class!(
         // above — without this, picking an already-running (but closed/minimized) app from
         // the grid would relaunch/reopen it via `taskbar::launch` instead of just bringing its
         // existing window forward.
+        //
+        // Looked up by bundle id, not a slot key: a grid cell stands for an installed app, and
+        // has no instance in mind to name (see `taskbar::slot_for_bundle_id`). `launch`
+        // likewise gets `None` for its pid, so "this app" stays the unit here throughout.
         #[unsafe(method(launchGridApp:))]
         fn launch_grid_app(&self, sender: &NSButton) {
             let Some(bundle_id) = sender.identifier() else {
@@ -101,11 +116,11 @@ define_class!(
             };
             let bundle_id = bundle_id.to_string();
             crate::apps_menu::close_for_launch();
-            match crate::taskbar::slots().into_iter().find(|s| s.bundle_id == bundle_id) {
+            match crate::taskbar::slot_for_bundle_id(&bundle_id) {
                 Some(slot) if !slot.windows.is_empty() => {
                     crate::model::raise(slot.windows[0].window_id);
                 }
-                _ => crate::taskbar::launch(&bundle_id),
+                _ => crate::taskbar::launch(&bundle_id, None),
             }
         }
     }

@@ -16,7 +16,10 @@ const ROW_WIDTH: f64 = 220.0;
 const ROW_PADDING: f64 = 4.0;
 
 struct Popup {
-    bundle_id: String,
+    // The `Slot::key` of the icon this popup belongs to, not a bundle id — an app running twice
+    // has an icon (and its own window list) per instance, so the popup has to know which one it
+    // was opened from.
+    slot_key: String,
     panel: Retained<NSPanel>,
     // Captured once at popup-creation time — used by `maybe_close_popup` to tell "still
     // hovering the icon that opened this" apart from "moved on entirely", without
@@ -25,7 +28,9 @@ struct Popup {
 }
 
 thread_local! {
-    static HOVERED_ID: RefCell<Option<String>> = const { RefCell::new(None) };
+    // Also a `Slot::key`, same reason as `Popup::slot_key` — it's read straight off the hovered
+    // button's identifier, which is what `render_windows` puts there.
+    static HOVERED_KEY: RefCell<Option<String>> = const { RefCell::new(None) };
     static POPUP: RefCell<Option<Popup>> = const { RefCell::new(None) };
 }
 
@@ -36,20 +41,22 @@ fn rect_contains(rect: NSRect, point: NSPoint) -> bool {
         && point.y <= rect.origin.y + rect.size.height
 }
 
-pub fn is_hovered(bundle_id: &str) -> bool {
-    HOVERED_ID.with(|h| h.borrow().as_deref() == Some(bundle_id))
+pub fn is_hovered(slot_key: &str) -> bool {
+    HOVERED_KEY.with(|h| h.borrow().as_deref() == Some(slot_key))
 }
 
 /// Called after every `render_windows` rebuild. An app that quits (or gets unpinned) mid-hover
 /// tears down its button and tracking area without the pointer ever actually crossing out of
 /// them, so AppKit never sends a real `mouseExited:` — this is what catches that case instead.
-pub fn reconcile(valid_bundle_ids: &[String]) {
-    let stale = HOVERED_ID.with(|h| match h.borrow().as_deref() {
-        Some(id) => !valid_bundle_ids.iter().any(|valid| valid == id),
+/// Keys rather than bundle ids, so one instance of an app quitting while its sibling keeps
+/// running still counts as the hovered icon going away.
+pub fn reconcile(valid_slot_keys: &[String]) {
+    let stale = HOVERED_KEY.with(|h| match h.borrow().as_deref() {
+        Some(key) => !valid_slot_keys.iter().any(|valid| valid == key),
         None => false,
     });
     if stale {
-        HOVERED_ID.with(|h| *h.borrow_mut() = None);
+        HOVERED_KEY.with(|h| *h.borrow_mut() = None);
         close_popup();
     }
 }
@@ -63,11 +70,11 @@ fn button_identifier(button: &NSButton) -> Option<String> {
 /// `BUTTONS`). Toggling an existing view's visibility, rather than restyling the button or
 /// re-rendering the bar, is what keeps hover feedback instant and geometry-free: the icon
 /// itself never changes size, which is what a bezel-based highlight did.
-fn set_icon_hovered(bundle_id: &str, hovered: bool) {
+fn set_icon_hovered(slot_key: &str, hovered: bool) {
     BUTTONS.with(|b| {
         HOVER_SHADES.with(|s| {
             for (button, shade) in b.borrow().iter().zip(s.borrow().iter()) {
-                if button_identifier(button).as_deref() == Some(bundle_id) {
+                if button_identifier(button).as_deref() == Some(slot_key) {
                     shade.setHidden(!hovered);
                 }
             }
@@ -76,7 +83,7 @@ fn set_icon_hovered(bundle_id: &str, hovered: bool) {
 }
 
 /// The Applications button gets the same wash, but its own storage — it's permanent, so it
-/// isn't in the per-render `HOVER_SHADES` list, and it has no bundle id to be found by.
+/// isn't in the per-render `HOVER_SHADES` list, and it has no slot key to be found by.
 fn set_apps_hovered(hovered: bool) {
     APPS_HOVER_SHADE.with(|s| {
         if let Some(shade) = s.borrow().as_ref() {
@@ -131,17 +138,17 @@ define_class!(
             self.icon_entered(event);
         }
 
-        // Icons don't overlap, so at any moment at most one is "entered" — the id being
-        // exited is whatever's in HOVERED_ID, not something re-derived from `hitTest` (the
+        // Icons don't overlap, so at any moment at most one is "entered" — the icon being
+        // exited is whatever's in HOVERED_KEY, not something re-derived from `hitTest` (the
         // pointer is already outside the icon's rect by the time this fires, so hitTest
         // wouldn't find it anyway).
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
-            if let Some(bundle_id) = HOVERED_ID.with(|h| h.borrow_mut().take()) {
-                set_icon_hovered(&bundle_id, false);
+            if let Some(slot_key) = HOVERED_KEY.with(|h| h.borrow_mut().take()) {
+                set_icon_hovered(&slot_key, false);
             }
             // Unconditional rather than tracked: the Applications button is the one region
-            // whose hover state isn't a bundle id, and clearing an already-clear wash costs a
+            // whose hover state isn't a slot key, and clearing an already-clear wash costs a
             // single `setHidden`.
             set_apps_hovered(false);
             maybe_close_popup();
@@ -165,18 +172,18 @@ impl HoverContentView {
         };
         // The Applications button shades like any other icon, but stops there — it stands for
         // the app list, not for a running app with windows to pick between, so there's no
-        // hover popup to open and nothing to remember in HOVERED_ID.
+        // hover popup to open and nothing to remember in HOVERED_KEY.
         if is_apps_button(button) {
             set_apps_hovered(true);
             return;
         }
-        let Some(bundle_id) = button_identifier(button) else {
+        let Some(slot_key) = button_identifier(button) else {
             return;
         };
 
-        HOVERED_ID.with(|h| *h.borrow_mut() = Some(bundle_id.clone()));
-        set_icon_hovered(&bundle_id, true);
-        show_or_update_popup(&bundle_id, button);
+        HOVERED_KEY.with(|h| *h.borrow_mut() = Some(slot_key.clone()));
+        set_icon_hovered(&slot_key, true);
+        show_or_update_popup(&slot_key, button);
     }
 }
 
@@ -201,17 +208,18 @@ impl HoverPopupView {
     }
 }
 
-fn show_or_update_popup(bundle_id: &str, button: &NSButton) {
+fn show_or_update_popup(slot_key: &str, button: &NSButton) {
     let already_showing =
-        POPUP.with(|p| p.borrow().as_ref().map(|popup| popup.bundle_id.as_str()) == Some(bundle_id));
+        POPUP.with(|p| p.borrow().as_ref().map(|popup| popup.slot_key.as_str()) == Some(slot_key));
     if already_showing {
         return;
     }
     close_popup();
 
     // Single-window (or zero-window, for a pinned app that isn't running) apps have nothing
-    // to choose between — a plain click on the icon already does the right thing.
-    let Some(slot) = taskbar::slots().into_iter().find(|s| s.bundle_id == bundle_id) else {
+    // to choose between — a plain click on the icon already does the right thing. Resolved by
+    // key, so an app running twice lists only the windows of the instance being hovered.
+    let Some(slot) = taskbar::slot_for_key(slot_key) else {
         return;
     };
     if slot.windows.len() <= 1 {
@@ -290,7 +298,7 @@ fn show_or_update_popup(bundle_id: &str, button: &NSButton) {
 
     POPUP.with(|p| {
         *p.borrow_mut() = Some(Popup {
-            bundle_id: bundle_id.to_string(),
+            slot_key: slot_key.to_string(),
             panel: popup_panel,
             icon_frame_screen,
         })
