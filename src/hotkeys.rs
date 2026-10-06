@@ -75,7 +75,7 @@ pub fn install() {
     // posture as the missing-tap case inside `run_tap_loop` — this stays quiet rather than
     // taking the process down.
     let _ = std::thread::Builder::new()
-        .name("barproto-hotkeys".to_owned())
+        .name("kock-hotkeys".to_owned())
         .spawn(run_tap_loop);
 }
 
@@ -129,7 +129,7 @@ unsafe extern "C-unwind" fn tap_callback(
 fn handle_event(event_type: CGEventType, event: NonNull<CGEvent>) -> *mut CGEvent {
     // Delivered regardless of the event mask, and once one arrives it is delivered *instead
     // of* every subsequent keystroke: a disabled tap is permanently deaf, so without this
-    // branch both gestures silently stop working until barproto is restarted. Timeouts are
+    // branch both gestures silently stop working until kock is restarted. Timeouts are
     // the common case (see the deadline discussion on `install`); `TapDisabledByUserInput`
     // is the window server dropping the tap for its own reasons. Either way the answer is
     // the same — turn it back on.

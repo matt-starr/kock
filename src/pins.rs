@@ -11,7 +11,7 @@ thread_local! {
 
 fn storage_path() -> PathBuf {
     let home = std::env::var("HOME").expect("HOME must be set");
-    PathBuf::from(home).join("Library/Application Support/barproto/pinned.txt")
+    PathBuf::from(home).join("Library/Application Support/kock/pinned.txt")
 }
 
 fn load() -> Vec<String> {

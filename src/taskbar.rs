@@ -172,7 +172,7 @@ thread_local! {
     // `bundle_icon` reads an .icns off disk, unlike the system icon lookups it sits in front
     // of, which are already cached in-process — and `icon_for` runs for every slot on every
     // render (~every 2s), on the main thread. Memoized per bundle id rather than repeated.
-    // An app's icon changing mid-session (an update landing while barproto is up) is rare
+    // An app's icon changing mid-session (an update landing while kock is up) is rare
     // enough not to be worth invalidating for; a restart picks it up.
     static BUNDLE_ICON_CACHE: RefCell<HashMap<String, Option<Retained<NSImage>>>> =
         RefCell::new(HashMap::new());

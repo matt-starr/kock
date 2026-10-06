@@ -1,5 +1,5 @@
 [package]
-name = "axrecon"
+name = "kock"
 version = "0.1.0"
 edition = "2024"
 
@@ -8,8 +8,9 @@ accessibility-sys = "0.2.0"
 block2 = "0.6.2"
 core-foundation = "0.10.1"
 core-foundation-sys = "0.8.7"
-core-graphics-types = "0.2.0"
+dispatch2 = "0.3.1"
 objc2 = "0.6.4"
 objc2-app-kit = "0.3.2"
+objc2-core-foundation = "0.3.2"
+objc2-core-graphics = "0.3.2"
 objc2-foundation = "0.3.2"
-oslog = { version = "0.2.0", default-features = false }

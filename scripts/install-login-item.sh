@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Installs the LaunchAgent that starts barproto at login. RunAtLoad only, no
+# Installs the LaunchAgent that starts kock at login. RunAtLoad only, no
 # KeepAlive — it launches once when you log in and is otherwise left alone,
-# so it doesn't fight the manual pkill-then-relaunch cycle used during
-# development.
+# so it doesn't fight restarts during development (use
+# `launchctl kickstart -k gui/$(id -u)/com.mattstarr.kock`).
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-LABEL="com.mattstarr.barproto"
-SRC="$ROOT/barproto/$LABEL.plist"
+LABEL="com.mattstarr.kock"
+SRC="$ROOT/$LABEL.plist"
 DEST="$HOME/Library/LaunchAgents/$LABEL.plist"
 
 mkdir -p "$HOME/Library/LaunchAgents"

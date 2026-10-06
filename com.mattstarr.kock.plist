@@ -3,10 +3,10 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.mattstarr.barproto</string>
+    <string>com.mattstarr.kock</string>
     <key>ProgramArguments</key>
     <array>
-        <string>$HOME/Applications/barproto.app/Contents/MacOS/barproto</string>
+        <string>$HOME/Applications/kock.app/Contents/MacOS/kock</string>
     </array>
     <key>RunAtLoad</key>
     <true/>

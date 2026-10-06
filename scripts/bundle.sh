@@ -2,21 +2,75 @@
 set -euo pipefail
 
 # TCC (the Accessibility permission database) keys the grant to this exact
-# signing identity + this exact launch path. Keep both fixed across rebuilds,
-# or you'll have to re-approve axrecon in System Settings > Privacy & Security
+# signing identity + this exact bundle path. Keep both fixed across rebuilds,
+# or you'll have to re-approve kock in System Settings > Privacy & Security
 # > Accessibility every single time.
 SIGNING_IDENTITY="taskbar-proto-dev"
-INSTALL_PATH="$HOME/bin/axrecon"
+APP_PATH="$HOME/Applications/kock.app"
+SERVICE="gui/$(id -u)/com.mattstarr.kock"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-cd "$ROOT/axrecon"
+cd "$ROOT"
 cargo build --release
 
-mkdir -p "$(dirname "$INSTALL_PATH")"
-cp target/release/axrecon "$INSTALL_PATH"
+# Build AppIcon.icns from kock-app.png, a black copy of kock.png (the white Applications
+# menu button icon). White suits the dark bar but disappears against Finder's and
+# Launchpad's light backgrounds. Both PNGs are cropped tight to their artwork, but macOS's
+# icon grid expects the artwork at roughly 824/1024 of the canvas with transparent margin
+# around it (the same reason main.rs draws the menu icon at APPS_ICON_SIZE rather than the
+# full button frame), so it's padded out first or Finder would draw it noticeably bigger
+# than every other icon.
+ICON_WORK="$(mktemp -d)"
+trap 'rm -rf "$ICON_WORK"' EXIT
+sips -Z 824 kock-app.png --out "$ICON_WORK/art.png" >/dev/null
+sips -p 1024 1024 "$ICON_WORK/art.png" --out "$ICON_WORK/master.png" >/dev/null
+ICONSET="$ICON_WORK/AppIcon.iconset"
+mkdir "$ICONSET"
+for size in 16 32 128 256 512; do
+    sips -z "$size" "$size" "$ICON_WORK/master.png" --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
+    double=$((size * 2))
+    sips -z "$double" "$double" "$ICON_WORK/master.png" --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
+done
+iconutil -c icns "$ICONSET" -o "$ICON_WORK/AppIcon.icns"
 
-codesign --force --sign "$SIGNING_IDENTITY" "$INSTALL_PATH"
-codesign --verify --verbose "$INSTALL_PATH"
+# Stop the running bar *before* touching the bundle. Rewriting Contents/MacOS/kock while
+# the old process still has those pages mapped invalidates their signature — the kernel
+# kills it, and the stale cdhash it caches for that path takes the *next* launch down too.
+# That shows up as `last exit reason = OS_REASON_CODESIGNING` in `launchctl print`, and the
+# bar just silently never comes back. The plist has no KeepAlive, so nothing restarts it
+# until the kickstart at the end of this script.
+if launchctl print "$SERVICE" >/dev/null 2>&1; then
+    launchctl kill SIGTERM "$SERVICE" 2>/dev/null || true
+    # SIGTERM isn't instant, and writing while it's still winding down is the very thing
+    # above. Bounded so a wedged process can't hang the script forever.
+    for _ in $(seq 20); do
+        pgrep -qf "$APP_PATH/Contents/MacOS/kock" || break
+        sleep 0.1
+    done
+fi
 
-echo "installed + signed: $INSTALL_PATH"
+mkdir -p "$APP_PATH/Contents/MacOS" "$APP_PATH/Contents/Resources"
+# rm before cp so the binary lands as a fresh inode instead of being overwritten in place —
+# same cached-cdhash problem as above, for the case where the old process hadn't fully gone.
+rm -f "$APP_PATH/Contents/MacOS/kock"
+cp target/release/kock "$APP_PATH/Contents/MacOS/kock"
+cp Info.plist "$APP_PATH/Contents/Info.plist"
+cp "$ICON_WORK/AppIcon.icns" "$APP_PATH/Contents/Resources/AppIcon.icns"
+
+codesign --force --deep --sign "$SIGNING_IDENTITY" "$APP_PATH"
+codesign --verify --verbose "$APP_PATH"
+
+# Finder and Launchpad cache icons per bundle; touching the bundle makes them notice the
+# new one without a logout.
+touch "$APP_PATH"
+
+# Only when the agent is actually loaded — a first-time install has no service to start
+# yet, and that's what install-login-item.sh is for.
+if launchctl print "$SERVICE" >/dev/null 2>&1; then
+    launchctl kickstart -k "$SERVICE"
+    echo "installed + signed + restarted: $APP_PATH"
+else
+    echo "installed + signed: $APP_PATH"
+    echo "LaunchAgent not loaded — run scripts/install-login-item.sh to start it"
+fi

@@ -56,7 +56,7 @@ struct MenuState {
     resign_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
     // Whatever app was frontmost right before we activated ourselves — restored on close so
     // keyboard focus lands back where the user actually was, instead of stranding it on
-    // barproto (which has no visible window or menu bar of its own to hand it back from).
+    // kock (which has no visible window or menu bar of its own to hand it back from).
     previous_app: Option<Retained<NSRunningApplication>>,
 }
 
@@ -183,7 +183,7 @@ pub fn show(button: &NSButton) {
     content_view.addSubview(&scroll_view);
 
     // A panel being "key" isn't enough on its own for the search field to actually receive
-    // keystrokes — barproto runs with `NSApplicationActivationPolicy::Accessory` and is never
+    // keystrokes — kock runs with `NSApplicationActivationPolicy::Accessory` and is never
     // the active application otherwise (that's what keeps the main bar from stealing focus),
     // so without this, keyboard input kept going to whichever app really was active.
     //

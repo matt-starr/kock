@@ -87,7 +87,7 @@ pub fn current_grouped() -> Vec<AppWindows> {
 /// plain fn pointer (not a capturing closure) so it trivially satisfies the `Send + 'static`
 /// bounds GCD's async dispatch requires, no Rc/Arc gymnastics needed.
 pub fn start(on_update: fn()) {
-    let ax_queue = DispatchQueue::new("com.barproto.ax", None);
+    let ax_queue = DispatchQueue::new("com.mattstarr.kock.ax", None);
     SCHEDULER.with(|s| *s.borrow_mut() = Some((ax_queue.clone(), on_update)));
 
     schedule_cycle(ax_queue);
@@ -353,7 +353,7 @@ fn subscribe_workspace_notifications() {
             &terminate_block,
         )
     };
-    // Leaking the block/observer tokens is fine here: barproto runs for the process
+    // Leaking the block/observer tokens is fine here: kock runs for the process
     // lifetime and never tears these down.
     std::mem::forget(terminate_block);
 }
@@ -387,7 +387,7 @@ fn poll_once() -> Vec<WindowInfo> {
         for window in ax::windows_for_pid(pid) {
             // Self-heals any window the notification-driven `snap::maybe_correct`/
             // `snap::recheck_all` paths missed (e.g. a dropped AX notification, or a window
-            // already mistiled before barproto last started) — this poll already touches
+            // already mistiled before kock last started) — this poll already touches
             // every window every `POLL_INTERVAL`, so piggybacking the correction here means
             // nothing can stay stuck under the bar for longer than one poll tick.
             snap::correct(window);

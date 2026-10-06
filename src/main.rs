@@ -44,8 +44,9 @@ const MAX_TITLE_CHARS: usize = 24;
 const CLOCK_WIDTH: f64 = 70.0;
 const CLOCK_FONT_SIZE: f64 = 15.0;
 
-// Baked into the binary rather than loaded from a Resources dir at runtime — bundle-barproto.sh
-// doesn't copy any resources into the .app, and embedding avoids needing to teach it to.
+// Baked into the binary rather than loaded from a Resources dir at runtime, so a plain
+// `cargo run` works without a bundle. The .app's AppIcon.icns comes from kock-app.png, a
+// black copy of this file (white doesn't show up on Finder's light background).
 const APPS_ICON_BYTES: &[u8] = include_bytes!("../kock.png");
 // kock.png is cropped tight to its artwork, whereas real app icons ship with transparent
 // margin baked into their canvas (macOS's icon grid leaves roughly a tenth of each side
@@ -197,7 +198,7 @@ fn subscribe_screen_notifications() {
         )
     };
     // Leaked deliberately, same as the workspace launch/terminate observers in model.rs:
-    // barproto runs for the process lifetime and never tears this down.
+    // kock runs for the process lifetime and never tears this down.
     std::mem::forget(block);
 }
 
@@ -589,7 +590,7 @@ fn main() {
     subscribe_screen_notifications();
     hotkeys::install();
     model::start(render_windows);
-    // Catches any window that was already mistiled under the bar before barproto started
+    // Catches any window that was already mistiled under the bar before kock started
     // (or was last restarted) — nothing else would ever correct it, since the periodic poll's
     // own self-heal (see `snap::correct`'s call site in `model.rs`) only runs from here on,
     // and the notification-driven paths only fire on a future move/resize/screen-change, not
