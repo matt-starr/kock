@@ -140,7 +140,7 @@ pub fn minimize_app(pid: i32) {
         for window in ax::windows_for_pid(pid) {
             // Same filter the poll applies — no point (and some risk) in minimizing the
             // phantom/desktop windows that never earn a taskbar entry in the first place.
-            if is_real_window(&ax::subrole(window)) {
+            if is_real_window(window, &ax::subrole(window)) {
                 ax::set_minimized(window, true);
             }
             ax::release_window(window);
@@ -393,7 +393,7 @@ fn poll_once() -> Vec<WindowInfo> {
             snap::correct(window);
             if let Some(window_id) = ax::window_id(window) {
                 let subrole = ax::subrole(window);
-                if is_real_window(&subrole) {
+                if is_real_window(window, &subrole) {
                     windows.push(WindowInfo {
                         window_id,
                         pid,
@@ -412,9 +412,22 @@ fn poll_once() -> Vec<WindowInfo> {
     windows
 }
 
+// Smallest an `AXUnknown` window can be and still count as real — see `is_real_window`.
+const MIN_UNKNOWN_WINDOW_SIZE: f64 = 100.0;
+
 // Learned from the Phase 1 axrecon logs, not guessed: a missing subrole (Finder's desktop
 // window) and `AXUnknown` (kitty's phantom empty-title window alongside its real one) both
-// show up as clutter that isn't a real, raisable user window.
-fn is_real_window(subrole: &Option<String>) -> bool {
-    !matches!(subrole.as_deref(), None | Some("AXUnknown"))
+// show up as clutter that isn't a real, raisable user window. But `AXUnknown` alone isn't
+// enough to reject on: apps that draw their own title bar (frameless Qt windows, e.g.
+// DSView) report their *main* window as `AXUnknown` with an empty title too, since there's
+// no standard window chrome for AX to describe. Size is what tells the two apart — a real
+// frameless main window is full-sized, the phantom isn't.
+fn is_real_window(window_element: AXUIElementRef, subrole: &Option<String>) -> bool {
+    match subrole.as_deref() {
+        None => false,
+        Some("AXUnknown") => ax::frame(window_element).is_some_and(|(_, size)| {
+            size.width >= MIN_UNKNOWN_WINDOW_SIZE && size.height >= MIN_UNKNOWN_WINDOW_SIZE
+        }),
+        Some(_) => true,
+    }
 }
