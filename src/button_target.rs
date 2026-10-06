@@ -95,6 +95,12 @@ define_class!(
             crate::apps_menu::show(sender);
         }
 
+        // Wired up on the clock (see main.rs) — pops the month calendar.
+        #[unsafe(method(showCalendar:))]
+        fn show_calendar(&self, sender: &NSButton) {
+            crate::calendar::show(sender);
+        }
+
         // Wired up per-cell on the Applications menu grid (see apps_menu.rs) — the bundle id
         // travels via `identifier`, same convention as the taskbar icons themselves, since
         // grid cells are plain `NSButton`s rather than `NSMenuItem`s. Closing the menu here

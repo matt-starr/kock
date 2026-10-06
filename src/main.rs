@@ -2,6 +2,7 @@ mod apps;
 mod apps_menu;
 mod ax;
 mod button_target;
+mod calendar;
 mod hotkeys;
 mod hover_view;
 mod model;
@@ -116,7 +117,9 @@ thread_local! {
     // teardown/rebuild treatment as BUTTONS, since they're keyed to the icons' frames, which
     // move whenever the model changes.
     static TRACKING_AREAS: RefCell<Vec<Retained<NSTrackingArea>>> = RefCell::new(Vec::new());
-    static CLOCK: RefCell<Option<Retained<NSTextField>>> = const { RefCell::new(None) };
+    // A borderless button rather than a label so clicking it can pop the calendar (see
+    // calendar.rs), KDE-style.
+    static CLOCK: RefCell<Option<Retained<NSButton>>> = const { RefCell::new(None) };
     // Set once in `main`; read by `hotkeys.rs` so the Option-tap gesture can open the
     // Applications menu positioned exactly like a real click on this same button.
     pub(crate) static APPS_BUTTON: RefCell<Option<Retained<NSButton>>> = const { RefCell::new(None) };
@@ -218,7 +221,7 @@ fn shade_box(mtm: MainThreadMarker, rect: NSRect, alpha: f64) -> Retained<NSBox>
 fn update_clock() {
     CLOCK.with(|c| {
         if let Some(field) = c.borrow().as_ref() {
-            field.setStringValue(&clock_text());
+            field.setTitle(&clock_text());
         }
     });
 }
@@ -563,13 +566,19 @@ fn main() {
     };
     content_view.addTrackingArea(&apps_tracking_area);
 
-    let clock_field = NSTextField::labelWithString(&clock_text(), mtm);
+    let clock_field = NSButton::initWithFrame(NSButton::alloc(mtm), NSRect::ZERO);
+    clock_field.setBordered(false);
+    clock_field.setTitle(&clock_text());
     clock_field.setFont(Some(&NSFont::systemFontOfSize(CLOCK_FONT_SIZE)));
     clock_field.setAlignment(NSTextAlignment::Right);
-    // `labelWithString` sizes the field to its default (small) font; `sizeToFit` recomputes
-    // that to match the font we just set, and its height is what we vertically center in the
-    // bar. Its width/origin get overwritten by the `setFrame` below, since we want a fixed
-    // column pinned to the right edge, not one that grows/shrinks with the current text.
+    if let Some(target) = &target {
+        unsafe { clock_field.setTarget(Some(target)) };
+        unsafe { clock_field.setAction(Some(sel!(showCalendar:))) };
+    }
+    // `sizeToFit` recomputes the height to match the font we just set, and that height is what
+    // we vertically center in the bar. Its width/origin get overwritten by the `setFrame`
+    // below, since we want a fixed column pinned to the right edge, not one that
+    // grows/shrinks with the current text.
     clock_field.sizeToFit();
     let clock_height = clock_field.frame().size.height;
     let clock_rect = NSRect::new(
