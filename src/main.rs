@@ -22,7 +22,9 @@ use objc2_app_kit::{
     NSBackingStoreType, NSBox, NSBoxType, NSButton, NSCellImagePosition, NSColor,
     NSFont, NSImage, NSImageScaling, NSMainMenuWindowLevel, NSMenu, NSMenuItem, NSPanel, NSScreen,
     NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions,
-    NSUserInterfaceItemIdentification, NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSUserInterfaceItemIdentification, NSAutoresizingMaskOptions, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowCollectionBehavior,
+    NSWindowStyleMask,
 };
 use objc2_foundation::{
     NSData, NSDate, NSDateFormatter, NSDateFormatterStyle, NSNotification, NSNotificationCenter,
@@ -509,6 +511,24 @@ fn main() {
     // `mouseEntered:` to drive the per-icon hover menu (see hover_view.rs).
     let content_view = hover_view::HoverContentView::new(mtm);
     panel.setContentView(Some(&content_view));
+
+    // Translucent bar: a clear, non-opaque window with a blur of whatever's behind it as the
+    // bottom-most subview. The shadow goes too — on a borderless window it's what draws the
+    // light rim around the bar's edge.
+    panel.setOpaque(false);
+    panel.setBackgroundColor(Some(&NSColor::clearColor()));
+    panel.setHasShadow(false);
+    let blur = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), content_view.bounds());
+    blur.setMaterial(NSVisualEffectMaterial::HUDWindow);
+    blur.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    // `Active` rather than the default follows-window-state: as an accessory app kock is almost
+    // never the active app, and an inactive effect view drops the blur for a flat fill.
+    blur.setState(NSVisualEffectState::Active);
+    // Tracks the content view through `setFrame_display` when the screen layout changes.
+    blur.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    content_view.addSubview(&blur);
 
     // Set before building any button below, since they all need it for target/action wiring.
     PANEL.with(|p| *p.borrow_mut() = Some(panel.clone()));
