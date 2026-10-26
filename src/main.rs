@@ -7,6 +7,7 @@ mod hotkeys;
 mod hover_view;
 mod model;
 mod pins;
+mod quit_on_close;
 mod snap;
 mod taskbar;
 

@@ -24,6 +24,7 @@ use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorks
 use objc2_foundation::{NSNotification, NSString as ObjcNSString};
 
 use crate::ax;
+use crate::quit_on_close;
 use crate::snap;
 
 // Every 1-3s per the handover; this is the *authoritative* rebuild, not an optimisation —
@@ -166,10 +167,16 @@ fn run_cycle(ax_queue: DispatchRetained<DispatchQueue>) {
     ax_queue.exec_async(move || {
         let windows = poll_once();
         DispatchQueue::main().exec_async(move || {
-            CURRENT.with(|c| {
+            let emptied: Vec<i32> = CURRENT.with(|c| {
                 let mut c = c.borrow_mut();
+                let had_windows: HashSet<i32> = c.iter().map(|w| w.pid).collect();
                 *c = reconcile(&c, windows);
+                let has_windows: HashSet<i32> = c.iter().map(|w| w.pid).collect();
+                had_windows.difference(&has_windows).copied().collect()
             });
+            for pid in emptied {
+                quit_on_close::windows_gone(pid);
+            }
             SCHEDULER.with(|s| {
                 if let Some((_, on_update)) = s.borrow().as_ref() {
                     on_update();
@@ -422,7 +429,7 @@ const MIN_UNKNOWN_WINDOW_SIZE: f64 = 100.0;
 // DSView) report their *main* window as `AXUnknown` with an empty title too, since there's
 // no standard window chrome for AX to describe. Size is what tells the two apart — a real
 // frameless main window is full-sized, the phantom isn't.
-fn is_real_window(window_element: AXUIElementRef, subrole: &Option<String>) -> bool {
+pub(crate) fn is_real_window(window_element: AXUIElementRef, subrole: &Option<String>) -> bool {
     match subrole.as_deref() {
         None => false,
         Some("AXUnknown") => ax::frame(window_element).is_some_and(|(_, size)| {
