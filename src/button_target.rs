@@ -1,6 +1,9 @@
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, AnyThread};
-use objc2_app_kit::{NSButton, NSMenuItem, NSUserInterfaceItemIdentification};
+use objc2_app_kit::{
+    NSButton, NSColorWell, NSMenuItem, NSSegmentedControl, NSSlider,
+    NSUserInterfaceItemIdentification,
+};
 use objc2_foundation::{NSObject, NSString};
 
 define_class!(
@@ -99,6 +102,44 @@ define_class!(
         #[unsafe(method(showCalendar:))]
         fn show_calendar(&self, sender: &NSButton) {
             crate::calendar::show(sender);
+        }
+
+        // Wired up on the bar's right-click menu and each icon's (see main.rs).
+        #[unsafe(method(showSettings:))]
+        fn show_settings(&self, _sender: &NSMenuItem) {
+            crate::settings::show();
+        }
+
+        // The settings window's controls (see settings.rs) — each just hands its sender over,
+        // since reading the new value back off the control is all there is to do here.
+        #[unsafe(method(opacityChanged:))]
+        fn opacity_changed(&self, sender: &NSSlider) {
+            crate::settings::opacity_changed(sender);
+        }
+
+        #[unsafe(method(appearanceChanged:))]
+        fn appearance_changed(&self, sender: &NSSegmentedControl) {
+            crate::settings::appearance_changed(sender);
+        }
+
+        #[unsafe(method(highlightChanged:))]
+        fn highlight_changed(&self, sender: &NSColorWell) {
+            crate::settings::highlight_changed(sender);
+        }
+
+        #[unsafe(method(useAccentChanged:))]
+        fn use_accent_changed(&self, sender: &NSButton) {
+            crate::settings::use_accent_changed(sender);
+        }
+
+        #[unsafe(method(digitHotkeysChanged:))]
+        fn digit_hotkeys_changed(&self, sender: &NSButton) {
+            crate::settings::digit_hotkeys_changed(sender);
+        }
+
+        #[unsafe(method(optionTapChanged:))]
+        fn option_tap_changed(&self, sender: &NSButton) {
+            crate::settings::option_tap_changed(sender);
         }
 
         // Wired up per-cell on the Applications menu grid (see apps_menu.rs) — the bundle id

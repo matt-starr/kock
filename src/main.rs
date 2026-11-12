@@ -8,6 +8,7 @@ mod hover_view;
 mod model;
 mod pins;
 mod quit_on_close;
+mod settings;
 mod snap;
 mod taskbar;
 
@@ -76,7 +77,8 @@ const BADGE_FONT_SIZE: f64 = 9.0;
 // significance.
 const BADGE_Y_OFFSET: f64 = 2.0;
 // KDE-style "this is the app you're currently in" shading: a tinted rounded panel filling the
-// icon's whole hit box, drawn *behind* the button. Accent-tinted to match the running
+// icon's whole hit box, drawn *behind* the button. Highlight-tinted (the accent unless changed in
+// settings) to match the running
 // indicator above it, but kept faint — it has to read as a background wash at a glance, not
 // compete with the icon sitting on top of it.
 const ACTIVE_SHADE_ALPHA: f64 = 0.25;
@@ -129,6 +131,10 @@ thread_local! {
     // The Applications button's own hover wash — permanent like the button it sits behind,
     // rather than living in HOVER_SHADES, which `render_windows` wipes every cycle.
     pub(crate) static APPS_HOVER_SHADE: RefCell<Option<Retained<NSBox>>> = const { RefCell::new(None) };
+    // The bar's two background layers, kept so the opacity setting can be re-applied live —
+    // see `apply_opacity`.
+    static BLUR: RefCell<Option<Retained<NSVisualEffectView>>> = const { RefCell::new(None) };
+    static TINT: RefCell<Option<Retained<NSBox>>> = const { RefCell::new(None) };
 }
 
 fn clock_text() -> Retained<NSString> {
@@ -217,8 +223,52 @@ fn shade_box(mtm: MainThreadMarker, rect: NSRect, alpha: f64) -> Retained<NSBox>
     shade.setBoxType(NSBoxType::Custom);
     shade.setBorderWidth(0.0);
     shade.setCornerRadius(ACTIVE_SHADE_RADIUS);
-    shade.setFillColor(&NSColor::controlAccentColor().colorWithAlphaComponent(alpha));
+    shade.setFillColor(&settings::highlight_color().colorWithAlphaComponent(alpha));
     shade
+}
+
+/// One slider covers the whole range from invisible to solid: the bottom half fades the blur
+/// in, the top half fades a solid window-colored tint in over it. The midpoint, 0.5, is the
+/// plain frosted-glass bar.
+fn apply_opacity() {
+    let opacity = settings::current().opacity;
+    BLUR.with(|b| {
+        if let Some(blur) = b.borrow().as_ref() {
+            blur.setAlphaValue((opacity * 2.0).min(1.0));
+        }
+    });
+    TINT.with(|t| {
+        if let Some(tint) = t.borrow().as_ref() {
+            tint.setAlphaValue((opacity * 2.0 - 1.0).max(0.0));
+        }
+    });
+}
+
+/// Pushes the current settings out to everything they affect. Called once at startup and again
+/// after every change in the settings window.
+pub(crate) fn apply_settings() {
+    let mtm = MainThreadMarker::new().expect("must run on the main thread");
+    settings::apply_appearance(mtm);
+    apply_opacity();
+    // The icons' shading and indicators pick the highlight color up as they're rebuilt; the
+    // Applications button's wash is permanent, so it's recolored in place.
+    APPS_HOVER_SHADE.with(|s| {
+        if let Some(shade) = s.borrow().as_ref() {
+            shade.setFillColor(&settings::highlight_color().colorWithAlphaComponent(HOVER_SHADE_ALPHA));
+        }
+    });
+    render_windows();
+}
+
+/// "Settings…", for the bar's own right-click menu and every icon's.
+fn settings_menu_item(mtm: MainThreadMarker) -> Retained<NSMenuItem> {
+    let item = NSMenuItem::new(mtm);
+    item.setTitle(&NSString::from_str("Settings…"));
+    unsafe { item.setAction(Some(sel!(showSettings:))) };
+    if let Some(target) = BUTTON_TARGET.with(|t| t.borrow().clone()) {
+        unsafe { item.setTarget(Some(&target)) };
+    }
+    item
 }
 
 fn update_clock() {
@@ -341,6 +391,10 @@ pub(crate) fn render_windows() {
                 unsafe { pin_item.setTarget(Some(target)) };
             }
             menu.addItem(&pin_item);
+            // Icons cover most of the bar, so the settings entry rides along on their menus
+            // too rather than only being reachable from the gaps between them.
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            menu.addItem(&settings_menu_item(mtm));
             unsafe { button.setMenu(Some(&menu)) };
 
             // Added *before* the button, since `addSubview:` stacks front-to-back in call
@@ -398,7 +452,7 @@ pub(crate) fn render_windows() {
                 indicator_bar.setBoxType(NSBoxType::Custom);
                 indicator_bar.setBorderWidth(0.0);
                 indicator_bar.setCornerRadius(0.0);
-                indicator_bar.setFillColor(&NSColor::controlAccentColor());
+                indicator_bar.setFillColor(&settings::highlight_color());
                 content_view.addSubview(&indicator_bar);
                 indicator_bars.push(indicator_bar);
             }
@@ -529,11 +583,30 @@ fn main() {
         NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
     );
     content_view.addSubview(&blur);
+    // The solid half of the opacity range — see `apply_opacity`. `windowBackgroundColor` is a
+    // dynamic color, so it follows the light/dark setting without being rebuilt.
+    let tint = NSBox::initWithFrame(NSBox::alloc(mtm), content_view.bounds());
+    tint.setBoxType(NSBoxType::Custom);
+    tint.setBorderWidth(0.0);
+    tint.setCornerRadius(0.0);
+    tint.setFillColor(&NSColor::windowBackgroundColor());
+    tint.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    content_view.addSubview(&tint);
+    BLUR.with(|b| *b.borrow_mut() = Some(blur));
+    TINT.with(|t| *t.borrow_mut() = Some(tint));
 
     // Set before building any button below, since they all need it for target/action wiring.
     PANEL.with(|p| *p.borrow_mut() = Some(panel.clone()));
     BUTTON_TARGET.with(|t| *t.borrow_mut() = Some(ButtonTarget::new()));
     let target = BUTTON_TARGET.with(|t| t.borrow().clone());
+
+    // Right-clicking anywhere on the bar that doesn't have a menu of its own (the gaps, the
+    // clock, the Applications button) bubbles up to this one.
+    let bar_menu = NSMenu::new(mtm);
+    bar_menu.addItem(&settings_menu_item(mtm));
+    unsafe { content_view.setMenu(Some(&bar_menu)) };
 
     // The Applications button — permanent, left edge, like CLOCK never torn down/rebuilt by
     // `render_windows`. Reserves its own icon-width slot via the offset in that function.
@@ -618,6 +691,9 @@ fn main() {
     panel.orderFrontRegardless();
 
     subscribe_screen_notifications();
+    // Before the hotkeys go live, so the tap never sees a gesture that's switched off. Its
+    // `render_windows` runs against an empty model here; `model::start` fills it in.
+    apply_settings();
     hotkeys::install();
     model::start(render_windows);
     // Catches any window that was already mistiled under the bar before kock started

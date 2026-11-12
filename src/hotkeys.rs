@@ -162,7 +162,10 @@ fn handle_event(event_type: CGEventType, event: NonNull<CGEvent>) -> *mut CGEven
         OPTION_TAP_CANDIDATE.with(|c| *c.borrow_mut() = false);
 
         let keycode = CGEvent::integer_value_field(Some(cg_event), CGEventField::KeyboardEventKeycode);
-        if let Some(&(_, digit)) = DIGIT_KEYCODES.iter().find(|&&(kc, _)| kc == keycode) {
+        // Switched off in settings, the keystroke passes through untouched and types its
+        // usual character.
+        let digit = DIGIT_KEYCODES.iter().find(|&&(kc, _)| kc == keycode);
+        if let Some(&(_, digit)) = digit.filter(|_| crate::settings::digit_hotkeys_enabled()) {
             // This callback runs on the tap thread, so hop onto the main thread before
             // touching AppKit/taskbar state — same discipline as everywhere else in this
             // codebase.
@@ -181,7 +184,8 @@ fn handle_event(event_type: CGEventType, event: NonNull<CGEvent>) -> *mut CGEven
 /// bar first.
 fn handle_flags_changed(flags: CGEventFlags) {
     let option_only = (flags & ALL_MODIFIERS) == CGEventFlags::MaskAlternate;
-    if option_only {
+    // Never armed while switched off in settings, so the release below has nothing to fire.
+    if option_only && crate::settings::option_tap_enabled() {
         OPTION_TAP_CANDIDATE.with(|c| *c.borrow_mut() = true);
     } else if flags.contains(CGEventFlags::MaskAlternate) {
         // Option still down, but now combined with some other modifier too.
