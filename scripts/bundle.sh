@@ -68,7 +68,24 @@ touch "$APP_PATH"
 # Only when the agent is actually loaded — a first-time install has no service to start
 # yet, and that's what install-login-item.sh is for.
 if launchctl print "$SERVICE" >/dev/null 2>&1; then
-    launchctl kickstart -k "$SERVICE"
+    # The first launch straight after re-signing sometimes gets SIGKILLed with a "Launch
+    # Constraint Violation" (namespace CODESIGNING in the crash report), while the same binary
+    # a moment later starts fine. So wait a few seconds to see it stay up, and retry if not.
+    for attempt in 1 2 3; do
+        launchctl kickstart -k "$SERVICE"
+        sleep 3
+        # Captured first rather than piped: under pipefail, `grep -q` quitting early can
+        # SIGPIPE launchctl and fail the check even when kock is running.
+        status="$(launchctl print "$SERVICE")"
+        if grep -q "^[[:space:]]*state = running" <<<"$status"; then
+            break
+        fi
+        if [ "$attempt" -eq 3 ]; then
+            echo "kock failed to stay running after $attempt attempts — see \`launchctl print $SERVICE\`" >&2
+            exit 1
+        fi
+        echo "kock didn't stay running (attempt $attempt), retrying..." >&2
+    done
     echo "installed + signed + restarted: $APP_PATH"
 else
     echo "installed + signed: $APP_PATH"
