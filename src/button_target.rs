@@ -142,6 +142,11 @@ define_class!(
             crate::settings::option_tap_changed(sender);
         }
 
+        #[unsafe(method(disableDockChanged:))]
+        fn disable_dock_changed(&self, sender: &NSButton) {
+            crate::settings::disable_dock_changed(sender);
+        }
+
         // Wired up per-cell on the Applications menu grid (see apps_menu.rs) — the bundle id
         // travels via `identifier`, same convention as the taskbar icons themselves, since
         // grid cells are plain `NSButton`s rather than `NSMenuItem`s. Closing the menu here

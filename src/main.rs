@@ -694,6 +694,7 @@ fn main() {
     // Before the hotkeys go live, so the tap never sees a gesture that's switched off. Its
     // `render_windows` runs against an empty model here; `model::start` fills it in.
     apply_settings();
+    settings::reconcile_dock();
     hotkeys::install();
     model::start(render_windows);
     // Catches any window that was already mistiled under the bar before kock started

@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -64,6 +65,8 @@ pub struct Settings {
     pub option_tap: bool,
     /// sRGB components of the active/hover highlight, or `None` to follow the system accent.
     pub highlight: Option<(f64, f64, f64)>,
+    /// Keeps the native Dock from ever sliding in — see `apply_dock`.
+    pub disable_dock: bool,
 }
 
 impl Default for Settings {
@@ -74,6 +77,7 @@ impl Default for Settings {
             digit_hotkeys: true,
             option_tap: true,
             highlight: None,
+            disable_dock: false,
         }
     }
 }
@@ -128,6 +132,7 @@ fn load() -> Settings {
             }
             "digit_hotkeys" => settings.digit_hotkeys = value != "false",
             "option_tap" => settings.option_tap = value != "false",
+            "disable_dock" => settings.disable_dock = value == "true",
             "highlight" => {
                 let parts: Vec<f64> = value.split(',').filter_map(|p| p.trim().parse().ok()).collect();
                 settings.highlight = match parts[..] {
@@ -147,12 +152,13 @@ fn save(settings: &Settings) {
         None => "accent".to_string(),
     };
     let contents = format!(
-        "opacity={}\nappearance={}\ndigit_hotkeys={}\noption_tap={}\nhighlight={}\n",
+        "opacity={}\nappearance={}\ndigit_hotkeys={}\noption_tap={}\nhighlight={}\ndisable_dock={}\n",
         settings.opacity,
         settings.appearance.key(),
         settings.digit_hotkeys,
         settings.option_tap,
         highlight,
+        settings.disable_dock,
     );
     let path = storage_path();
     if let Some(dir) = path.parent() {
@@ -207,6 +213,53 @@ pub fn apply_appearance(mtm: MainThreadMarker) {
     NSApplication::sharedApplication(mtm).setAppearance(appearance.as_deref());
 }
 
+// --- The native Dock. ---
+
+/// The Dock can't actually be turned off — it's a launchd-managed system process that also
+/// runs Mission Control, Spaces and the Cmd-Tab switcher — and auto-hide alone still lets it
+/// slide in whenever the mouse touches the bottom edge. So it's left on auto-hide with a reveal
+/// delay long enough (in seconds) that it never gets the chance.
+const DOCK_HIDDEN_DELAY: &str = "1000";
+
+fn defaults(args: &[&str]) -> Option<String> {
+    let output = Command::new("/usr/bin/defaults").args(args).output().ok()?;
+    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Rewrites the Dock's preferences to match `disable`, then restarts it so they take effect
+/// (launchd brings it straight back). Run off the main thread, since it shells out.
+fn apply_dock(disable: bool) {
+    std::thread::spawn(move || {
+        if disable {
+            defaults(&["write", "com.apple.dock", "autohide", "-bool", "true"]);
+            defaults(&["write", "com.apple.dock", "autohide-delay", "-float", DOCK_HIDDEN_DELAY]);
+        } else {
+            // Back to the stock reveal delay. Auto-hide itself stays on, since the bar still
+            // covers the strip the Dock would otherwise sit in.
+            defaults(&["delete", "com.apple.dock", "autohide-delay"]);
+        }
+        let _ = Command::new("/usr/bin/killall").arg("Dock").status();
+    });
+}
+
+/// Called once at startup: re-disables the Dock if the setting is on but its preferences have
+/// since been reset (a macOS update, or someone running `defaults delete`). Skipped when they
+/// already match, so a normal launch doesn't restart the Dock for nothing.
+pub fn reconcile_dock() {
+    if !current().disable_dock {
+        return;
+    }
+    std::thread::spawn(|| {
+        let delay = defaults(&["read", "com.apple.dock", "autohide-delay"]);
+        let delay_ok = delay.and_then(|d| d.parse::<f64>().ok())
+            == DOCK_HIDDEN_DELAY.parse::<f64>().ok();
+        let autohide_ok = defaults(&["read", "com.apple.dock", "autohide"]).as_deref() == Some("1");
+        if !(delay_ok && autohide_ok) {
+            apply_dock(true);
+        }
+    });
+}
+
 // --- Control actions, forwarded from `ButtonTarget` (see button_target.rs). ---
 
 pub fn opacity_changed(slider: &NSSlider) {
@@ -229,6 +282,14 @@ pub fn digit_hotkeys_changed(checkbox: &NSButton) {
 pub fn option_tap_changed(checkbox: &NSButton) {
     let on = checkbox.state() == NSControlStateValueOn;
     update(|s| s.option_tap = on);
+}
+
+pub fn disable_dock_changed(checkbox: &NSButton) {
+    let on = checkbox.state() == NSControlStateValueOn;
+    // Applied here rather than from `apply_settings`, which runs on every settings change and
+    // would otherwise restart the Dock each time the opacity slider moves.
+    update(|s| s.disable_dock = on);
+    apply_dock(on);
 }
 
 pub fn highlight_changed(well: &NSColorWell) {
@@ -282,7 +343,7 @@ const LABEL_WIDTH: f64 = 130.0;
 const CONTROL_X: f64 = PADDING + LABEL_WIDTH;
 const CONTROL_WIDTH: f64 = WINDOW_WIDTH - CONTROL_X - PADDING;
 const COLOR_WELL_WIDTH: f64 = 44.0;
-const ROWS: usize = 5;
+const ROWS: usize = 6;
 
 fn label(text: &str, y: f64, mtm: MainThreadMarker) -> Retained<NSTextField> {
     let field = NSTextField::labelWithString(&NSString::from_str(text), mtm);
@@ -430,6 +491,17 @@ pub fn show() {
     );
     place(&option_tap, row_y(4), CONTROL_WIDTH);
     content.addSubview(&option_tap);
+
+    content.addSubview(&label("Dock", row_y(5), mtm));
+    let disable_dock = checkbox(
+        "Never show the macOS Dock",
+        settings.disable_dock,
+        sel!(disableDockChanged:),
+        target,
+        mtm,
+    );
+    place(&disable_dock, row_y(5), CONTROL_WIDTH);
+    content.addSubview(&disable_dock);
 
     window.center();
     #[allow(deprecated)]
