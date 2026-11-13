@@ -1,6 +1,9 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use accessibility_sys::AXUIElementRef;
 use core_foundation_sys::base::{CFRetain, CFTypeRef};
-use objc2_app_kit::{NSApplicationActivationPolicy, NSWorkspace};
+use objc2::MainThreadMarker;
+use objc2_app_kit::{NSApplicationActivationPolicy, NSScreen, NSWorkspace};
 use objc2_core_foundation::{CGPoint, CGSize};
 use objc2_core_graphics::{CGDisplayBounds, CGMainDisplayID};
 
@@ -13,11 +16,12 @@ use crate::{ax, model};
 struct SendableElement(AXUIElementRef);
 unsafe impl Send for SendableElement {}
 
-/// Corrects any window whose frame overlaps the bar's strip at the bottom of the screen —
-/// covers macOS's native edge-tiling gesture (drag to the top/side to fill the screen/half
-/// the screen) along with a plain manual resize or drag, since AX reports the same
-/// notification either way and there's no way to tell them apart from here. Matches how the
-/// real Dock affects *any* maximized window, not just ones tiled a specific way.
+/// Corrects a *tiled* window whose frame overlaps the bar's strip at the bottom of the
+/// screen — macOS's native edge-tiling gesture (drag to the top/side to fill the screen/half
+/// the screen), the green button's tile options, and the Window menu's Fill all run down to
+/// the screen's bottom edge, since the auto-hidden Dock reserves nothing there. A window that
+/// was merely dragged or resized partly under the bar is left alone: AX reports the same
+/// notification either way, so it's told apart by its frame (see `is_tiled`) instead.
 ///
 /// Can't do better than "react after the fact": the native tiling gesture's own size
 /// calculation happens inside WindowServer, entirely private and not observable mid-drag, so
@@ -78,6 +82,49 @@ fn on_main_display(position: CGPoint, size: CGSize) -> bool {
         && center_y <= main_bounds.origin.y + main_bounds.size.height
 }
 
+// macOS's tiles sit inset by a few points when "Tiled windows have margins" is on, and edges
+// shared between two tiles split the margin, so every edge is matched with this much slack.
+const TILE_TOLERANCE: f64 = 24.0;
+
+// The menu bar's height on the main display, as f64 bits. Read on the AX queue, but it can
+// only be measured through `NSScreen` on the main thread — see `update_menu_bar_height`.
+static MENU_BAR_HEIGHT: AtomicU64 = AtomicU64::new(0);
+
+/// Re-measures the menu bar for `is_tiled`. Call at startup and whenever the screen
+/// configuration changes, before the `recheck_all` that follows.
+pub fn update_menu_bar_height(mtm: MainThreadMarker) {
+    let Some(screen) = NSScreen::mainScreen(mtm) else {
+        return;
+    };
+    let frame = screen.frame();
+    let visible = screen.visibleFrame();
+    let height = (frame.origin.y + frame.size.height) - (visible.origin.y + visible.size.height);
+    MENU_BAR_HEIGHT.store(height.max(0.0).to_bits(), Ordering::Relaxed);
+}
+
+fn near(value: f64, targets: &[f64]) -> bool {
+    targets.iter().any(|t| (value - t).abs() <= TILE_TOLERANCE)
+}
+
+/// Whether the frame lines up with one of the tiles macOS offers that reaches the bottom of
+/// the screen — full height or a bottom quarter, in a full-width or half-width column. Every
+/// edge has to match, so a window being dragged around doesn't pass for one just because its
+/// bottom edge sweeps past the screen's on the way down.
+fn is_tiled(position: CGPoint, size: CGSize) -> bool {
+    let main_bounds = CGDisplayBounds(CGMainDisplayID());
+    let left = main_bounds.origin.x;
+    let width = main_bounds.size.width;
+    let screen_bottom = main_bounds.origin.y + main_bounds.size.height;
+    let top = main_bounds.origin.y + f64::from_bits(MENU_BAR_HEIGHT.load(Ordering::Relaxed));
+    let center_x = left + width / 2.0;
+    let center_y = top + (screen_bottom - top) / 2.0;
+
+    near(position.x, &[left, center_x])
+        && near(position.x + size.width, &[center_x, left + width])
+        && near(position.y, &[top, center_y])
+        && near(position.y + size.height, &[screen_bottom])
+}
+
 // `pub(crate)` so `model.rs`'s poll can run this on every window it already has an element
 // handle for, rather than `recheck_all` doing a second, separate full AX enumeration every
 // cycle — see the call site in `poll_once` for why this is the periodic self-heal and
@@ -87,7 +134,7 @@ pub(crate) fn correct(element: AXUIElementRef) {
         return;
     };
 
-    if !on_main_display(position, size) {
+    if !on_main_display(position, size) || !is_tiled(position, size) {
         return;
     }
 

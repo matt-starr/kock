@@ -193,6 +193,7 @@ fn relayout() {
     // sitting still don't get an AX move/resize notification just because the *screen*
     // changed under them — without this, snap-to-edge silently stops correcting any window
     // that isn't dragged or resized again after a monitor switch.
+    snap::update_menu_bar_height(mtm);
     snap::recheck_all();
 }
 
@@ -696,6 +697,8 @@ fn main() {
     apply_settings();
     settings::reconcile_dock();
     hotkeys::install();
+    // Before `model::start`, whose first poll already runs `snap::correct` on every window.
+    snap::update_menu_bar_height(mtm);
     model::start(render_windows);
     // Catches any window that was already mistiled under the bar before kock started
     // (or was last restarted) — nothing else would ever correct it, since the periodic poll's
