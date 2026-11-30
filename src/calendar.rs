@@ -1,34 +1,47 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
+use std::time::Duration;
 
 use block2::RcBlock;
+use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationOptions, NSBackingStoreType, NSButton, NSDatePicker,
-    NSDatePickerElementFlags, NSDatePickerStyle, NSFocusRingType, NSFont, NSMainMenuWindowLevel, NSPanel,
-    NSRunningApplication, NSTextAlignment, NSTextField, NSView, NSWindowCollectionBehavior,
-    NSWindowDidResignKeyNotification, NSWindowStyleMask, NSWorkspace,
+    NSApplication, NSApplicationActivationOptions, NSBackingStoreType, NSBox, NSBoxType, NSButton,
+    NSColor, NSDatePicker, NSDatePickerElementFlags, NSDatePickerStyle, NSFocusRingType, NSFont,
+    NSFontWeightLight, NSMainMenuWindowLevel, NSPanel, NSRunningApplication, NSTextAlignment,
+    NSTextField, NSView, NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState,
+    NSVisualEffectView, NSWindowCollectionBehavior, NSWindowDidResignKeyNotification,
+    NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
     NSDate, NSDateFormatter, NSDateFormatterStyle, NSNotification, NSNotificationCenter,
-    NSObjectProtocol, NSPoint, NSRect, NSSize,
+    NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
 };
 
-// KDE Plasma's digital-clock popup: the full date as a header over a month calendar. The
-// month grid itself is AppKit's own graphical `NSDatePicker` rather than a hand-built one — it
-// already does month navigation, locale-aware weekday order and today-highlighting.
-const PANEL_PADDING: f64 = 12.0;
-const HEADER_FONT_SIZE: f64 = 15.0;
-const HEADER_GAP: f64 = 8.0;
+// KDE Plasma's digital-clock popup: a live clock with seconds and the full date over a
+// spacious month calendar, styled with the same frosted-glass translucency as the bar itself.
+// The month grid is AppKit's own graphical `NSDatePicker` — it already does month navigation,
+// locale-aware weekday order, and today-highlighting.
+const PANEL_PADDING: f64 = 24.0;
+const MIN_CONTENT_WIDTH: f64 = 300.0;
+const CLOCK_FONT_SIZE: f64 = 34.0;
+const DATE_FONT_SIZE: f64 = 14.0;
+const CLOCK_DATE_GAP: f64 = 4.0;
+const DIVIDER_GAP: f64 = 14.0;
 // The graphical picker draws much smaller than KDE's calendar at its natural size, and has no
 // API to lay out bigger — scaling its bounds is the only way to enlarge it, and it renders
 // sharply at that scale since it's all vector drawing.
-const CALENDAR_SCALE: f64 = 1.5;
+const CALENDAR_SCALE: f64 = 2.0;
 
 struct CalendarState {
+    generation: u64,
     panel: Retained<CalendarPanel>,
+    blur: Retained<NSVisualEffectView>,
+    tint: Retained<NSBox>,
+    clock_label: Retained<NSTextField>,
+    date_label: Retained<NSTextField>,
     // Scoped to this exact panel instance, so each `show()` registers its own and `close()`
     // removes it — same reasoning as apps_menu.rs's observers.
     resign_observer: Retained<ProtocolObject<dyn NSObjectProtocol>>,
@@ -39,6 +52,58 @@ struct CalendarState {
 
 thread_local! {
     static CALENDAR: RefCell<Option<CalendarState>> = const { RefCell::new(None) };
+    static CALENDAR_GENERATION: Cell<u64> = const { Cell::new(0) };
+}
+
+fn time_with_seconds_text() -> Retained<NSString> {
+    NSDateFormatter::localizedStringFromDate_dateStyle_timeStyle(
+        &NSDate::now(),
+        NSDateFormatterStyle::NoStyle,
+        NSDateFormatterStyle::MediumStyle,
+    )
+}
+
+fn full_date_text() -> Retained<NSString> {
+    NSDateFormatter::localizedStringFromDate_dateStyle_timeStyle(
+        &NSDate::now(),
+        NSDateFormatterStyle::FullStyle,
+        NSDateFormatterStyle::NoStyle,
+    )
+}
+
+fn schedule_clock_tick(generation: u64) {
+    let _ = DispatchQueue::main().after(
+        Duration::from_secs(1)
+            .try_into()
+            .expect("1s fits in a DispatchTime delta"),
+        move || {
+            let still_open = CALENDAR.with(|c| {
+                let borrow = c.borrow();
+                let Some(state) = borrow.as_ref() else {
+                    return false;
+                };
+                if state.generation != generation {
+                    return false;
+                }
+                state.clock_label.setStringValue(&time_with_seconds_text());
+                state.date_label.setStringValue(&full_date_text());
+                true
+            });
+            if still_open {
+                schedule_clock_tick(generation);
+            }
+        },
+    );
+}
+
+pub(crate) fn apply_opacity() {
+    let opacity = crate::settings::current().calendar_opacity;
+    CALENDAR.with(|c| {
+        if let Some(state) = c.borrow().as_ref() {
+            state.blur.setAlphaValue((opacity * 2.0).min(1.0));
+            state.tint.setAlphaValue((opacity * 2.0 - 1.0).max(0.0));
+        }
+    });
 }
 
 pub fn close() {
@@ -52,7 +117,7 @@ pub fn close() {
 }
 
 /// A click on the clock — toggles, same convention as the Applications button.
-pub fn show(clock: &NSButton) {
+pub fn show(_clock: &NSButton) {
     if CALENDAR.with(|c| c.borrow().is_some()) {
         close();
         return;
@@ -78,32 +143,46 @@ pub fn show(clock: &NSButton) {
     let natural = picker.frame().size;
     let calendar_size = NSSize::new(natural.width * CALENDAR_SCALE, natural.height * CALENDAR_SCALE);
 
-    let header = NSTextField::labelWithString(
-        &NSDateFormatter::localizedStringFromDate_dateStyle_timeStyle(
-            &NSDate::now(),
-            NSDateFormatterStyle::FullStyle,
-            NSDateFormatterStyle::NoStyle,
-        ),
-        mtm,
-    );
-    header.setFont(Some(&NSFont::boldSystemFontOfSize(HEADER_FONT_SIZE)));
-    header.setAlignment(NSTextAlignment::Center);
-    header.sizeToFit();
-    let header_height = header.frame().size.height;
+    let clock_label = NSTextField::labelWithString(&time_with_seconds_text(), mtm);
+    clock_label.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
+        CLOCK_FONT_SIZE,
+        unsafe { NSFontWeightLight },
+    )));
+    clock_label.setAlignment(NSTextAlignment::Center);
+    clock_label.sizeToFit();
+    let clock_height = clock_label.frame().size.height;
 
-    let content_width = calendar_size.width.max(header.frame().size.width);
+    let date_label = NSTextField::labelWithString(&full_date_text(), mtm);
+    date_label.setFont(Some(&NSFont::systemFontOfSize(DATE_FONT_SIZE)));
+    date_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    date_label.setAlignment(NSTextAlignment::Center);
+    date_label.sizeToFit();
+    let date_height = date_label.frame().size.height;
+
+    let content_width = calendar_size
+        .width
+        .max(clock_label.frame().size.width)
+        .max(date_label.frame().size.width)
+        .max(MIN_CONTENT_WIDTH);
     let panel_size = NSSize::new(
         content_width + PANEL_PADDING * 2.0,
-        PANEL_PADDING * 2.0 + header_height + HEADER_GAP + calendar_size.height,
+        PANEL_PADDING * 2.0
+            + clock_height
+            + CLOCK_DATE_GAP
+            + date_height
+            + DIVIDER_GAP
+            + 1.0
+            + DIVIDER_GAP
+            + calendar_size.height,
     );
 
-    // Sits on top of the bar, right-aligned with the clock's right edge — which is the
-    // screen's, so this never spills off it the way left-aligning to the clock would.
-    let clock_frame_screen = main_panel.convertRectToScreen(clock.frame());
+    // Sits on top of the bar, flush with the screen's bottom-right corner even though the
+    // Show Desktop button sits to the right of the clock.
+    let bar_frame = main_panel.frame();
     let panel_frame = NSRect::new(
         NSPoint::new(
-            clock_frame_screen.origin.x + clock_frame_screen.size.width - panel_size.width,
-            main_panel.frame().origin.y + crate::BAR_HEIGHT,
+            bar_frame.origin.x + bar_frame.size.width - panel_size.width,
+            bar_frame.origin.y + crate::BAR_HEIGHT,
         ),
         panel_size,
     );
@@ -121,17 +200,60 @@ pub fn show(clock: &NSButton) {
     panel.setHidesOnDeactivate(false);
     unsafe { panel.setReleasedWhenClosed(false) };
 
-    let content_view = NSView::initWithFrame(
-        NSView::alloc(mtm),
-        NSRect::new(NSPoint::new(0.0, 0.0), panel_size),
-    );
+    // Same translucent frosted-glass recipe and opacity curve as the bar itself (see
+    // `main::apply_opacity`).
+    panel.setOpaque(false);
+    panel.setBackgroundColor(Some(&NSColor::clearColor()));
+    panel.setHasShadow(false);
+
+    let bounds = NSRect::new(NSPoint::new(0.0, 0.0), panel_size);
+    let content_view = NSView::initWithFrame(NSView::alloc(mtm), bounds);
     panel.setContentView(Some(&content_view));
 
-    header.setFrame(NSRect::new(
-        NSPoint::new(PANEL_PADDING, panel_size.height - PANEL_PADDING - header_height),
-        NSSize::new(content_width, header_height),
+    let opacity = crate::settings::current().calendar_opacity;
+
+    let blur = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), bounds);
+    blur.setMaterial(NSVisualEffectMaterial::HUDWindow);
+    blur.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    blur.setState(NSVisualEffectState::Active);
+    blur.setAlphaValue((opacity * 2.0).min(1.0));
+    content_view.addSubview(&blur);
+
+    let tint = NSBox::initWithFrame(NSBox::alloc(mtm), bounds);
+    tint.setBoxType(NSBoxType::Custom);
+    tint.setBorderWidth(0.0);
+    tint.setCornerRadius(0.0);
+    tint.setFillColor(&NSColor::windowBackgroundColor());
+    tint.setAlphaValue((opacity * 2.0 - 1.0).max(0.0));
+    content_view.addSubview(&tint);
+
+    let clock_y = panel_size.height - PANEL_PADDING - clock_height;
+    clock_label.setFrame(NSRect::new(
+        NSPoint::new(PANEL_PADDING, clock_y),
+        NSSize::new(content_width, clock_height),
     ));
-    content_view.addSubview(&header);
+    content_view.addSubview(&clock_label);
+
+    let date_y = clock_y - CLOCK_DATE_GAP - date_height;
+    date_label.setFrame(NSRect::new(
+        NSPoint::new(PANEL_PADDING, date_y),
+        NSSize::new(content_width, date_height),
+    ));
+    content_view.addSubview(&date_label);
+
+    let divider_y = date_y - DIVIDER_GAP - 1.0;
+    let divider = NSBox::initWithFrame(
+        NSBox::alloc(mtm),
+        NSRect::new(
+            NSPoint::new(PANEL_PADDING, divider_y),
+            NSSize::new(content_width, 1.0),
+        ),
+    );
+    divider.setBoxType(NSBoxType::Custom);
+    divider.setBorderWidth(0.0);
+    divider.setCornerRadius(0.0);
+    divider.setFillColor(&NSColor::separatorColor());
+    content_view.addSubview(&divider);
 
     // Frame at the scaled size, bounds at the natural size — that pairing is what makes the
     // picker draw (and hit-test) its natural layout scaled up to fill the frame.
@@ -152,14 +274,25 @@ pub fn show(clock: &NSButton) {
     panel.orderFrontRegardless();
     panel.makeKeyWindow();
 
+    let generation = CALENDAR_GENERATION.with(|g| {
+        let next = g.get().wrapping_add(1);
+        g.set(next);
+        next
+    });
     let resign_observer = subscribe_resign_notifications(&panel);
     CALENDAR.with(|c| {
         *c.borrow_mut() = Some(CalendarState {
+            generation,
             panel,
+            blur,
+            tint,
+            clock_label,
+            date_label,
             resign_observer,
             previous_app,
         })
     });
+    schedule_clock_tick(generation);
 }
 
 fn subscribe_resign_notifications(
