@@ -129,6 +129,11 @@ define_class!(
             crate::settings::opacity_changed(sender);
         }
 
+        #[unsafe(method(calendarOpacityChanged:))]
+        fn calendar_opacity_changed(&self, sender: &NSSlider) {
+            crate::settings::calendar_opacity_changed(sender);
+        }
+
         #[unsafe(method(appearanceChanged:))]
         fn appearance_changed(&self, sender: &NSSegmentedControl) {
             crate::settings::appearance_changed(sender);

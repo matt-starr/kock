@@ -58,6 +58,9 @@ pub struct Settings {
     /// 0..1, where 0.5 is the plain frosted-glass bar — see `main::apply_opacity` for how the
     /// two halves of the range map onto the blur and the solid tint.
     pub opacity: f64,
+    /// Same 0..1 curve for the calendar popup, defaulting much more opaque than the bar so the
+    /// dates and live clock stay easy to read over busy windows.
+    pub calendar_opacity: f64,
     pub appearance: Appearance,
     /// Option+1..9 clicks the Nth taskbar icon.
     pub digit_hotkeys: bool,
@@ -75,6 +78,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             opacity: 0.5,
+            calendar_opacity: 0.85,
             appearance: Appearance::System,
             digit_hotkeys: true,
             option_tap: true,
@@ -128,6 +132,11 @@ fn load() -> Settings {
                     settings.opacity = v.clamp(0.0, 1.0);
                 }
             }
+            "calendar_opacity" => {
+                if let Ok(v) = value.parse::<f64>() {
+                    settings.calendar_opacity = v.clamp(0.0, 1.0);
+                }
+            }
             "appearance" => {
                 if let Some(a) = Appearance::ALL.iter().find(|a| a.key() == value) {
                     settings.appearance = *a;
@@ -156,8 +165,9 @@ fn save(settings: &Settings) {
         None => "accent".to_string(),
     };
     let contents = format!(
-        "opacity={}\nappearance={}\ndigit_hotkeys={}\noption_tap={}\nhighlight={}\nwindow_previews={}\ndisable_dock={}\n",
+        "opacity={}\ncalendar_opacity={}\nappearance={}\ndigit_hotkeys={}\noption_tap={}\nhighlight={}\nwindow_previews={}\ndisable_dock={}\n",
         settings.opacity,
+        settings.calendar_opacity,
         settings.appearance.key(),
         settings.digit_hotkeys,
         settings.option_tap,
@@ -272,6 +282,11 @@ pub fn opacity_changed(slider: &NSSlider) {
     update(|s| s.opacity = opacity);
 }
 
+pub fn calendar_opacity_changed(slider: &NSSlider) {
+    let opacity = slider.doubleValue().clamp(0.0, 1.0);
+    update(|s| s.calendar_opacity = opacity);
+}
+
 pub fn appearance_changed(control: &NSSegmentedControl) {
     let Some(&appearance) = Appearance::ALL.get(control.selectedSegment() as usize) else {
         return;
@@ -353,7 +368,7 @@ const LABEL_WIDTH: f64 = 130.0;
 const CONTROL_X: f64 = PADDING + LABEL_WIDTH;
 const CONTROL_WIDTH: f64 = WINDOW_WIDTH - CONTROL_X - PADDING;
 const COLOR_WELL_WIDTH: f64 = 44.0;
-const ROWS: usize = 7;
+const ROWS: usize = 8;
 
 fn label(text: &str, y: f64, mtm: MainThreadMarker) -> Retained<NSTextField> {
     let field = NSTextField::labelWithString(&NSString::from_str(text), mtm);
@@ -426,7 +441,7 @@ pub fn show() {
     // Rows top to bottom; AppKit's y runs bottom-up, so row 0 sits highest.
     let row_y = |row: usize| PADDING + (ROWS - 1 - row) as f64 * ROW_HEIGHT;
 
-    content.addSubview(&label("Opacity", row_y(0), mtm));
+    content.addSubview(&label("Bar opacity", row_y(0), mtm));
     let slider = unsafe {
         NSSlider::sliderWithValue_minValue_maxValue_target_action(
             settings.opacity,
@@ -441,7 +456,22 @@ pub fn show() {
     place(&slider, row_y(0), CONTROL_WIDTH);
     content.addSubview(&slider);
 
-    content.addSubview(&label("Appearance", row_y(1), mtm));
+    content.addSubview(&label("Popup opacity", row_y(1), mtm));
+    let calendar_slider = unsafe {
+        NSSlider::sliderWithValue_minValue_maxValue_target_action(
+            settings.calendar_opacity,
+            0.0,
+            1.0,
+            target,
+            Some(sel!(calendarOpacityChanged:)),
+            mtm,
+        )
+    };
+    calendar_slider.setContinuous(true);
+    place(&calendar_slider, row_y(1), CONTROL_WIDTH);
+    content.addSubview(&calendar_slider);
+
+    content.addSubview(&label("Appearance", row_y(2), mtm));
     let labels: Vec<Retained<NSString>> =
         Appearance::ALL.iter().map(|a| NSString::from_str(a.label())).collect();
     let segments = unsafe {
@@ -455,10 +485,10 @@ pub fn show() {
     };
     let selected = Appearance::ALL.iter().position(|a| *a == settings.appearance).unwrap_or(0);
     segments.setSelectedSegment(selected as isize);
-    place(&segments, row_y(1), CONTROL_WIDTH);
+    place(&segments, row_y(2), CONTROL_WIDTH);
     content.addSubview(&segments);
 
-    content.addSubview(&label("Highlight colour", row_y(2), mtm));
+    content.addSubview(&label("Highlight colour", row_y(3), mtm));
     let color_well = NSColorWell::colorWellWithStyle(NSColorWellStyle::Default, mtm);
     color_well.setColor(&highlight_color());
     unsafe {
@@ -466,7 +496,7 @@ pub fn show() {
         color_well.setAction(Some(sel!(highlightChanged:)));
     }
     color_well.setContinuous(true);
-    place(&color_well, row_y(2), COLOR_WELL_WIDTH);
+    place(&color_well, row_y(3), COLOR_WELL_WIDTH);
     content.addSubview(&color_well);
     let use_accent = checkbox(
         "Use system accent",
@@ -475,13 +505,13 @@ pub fn show() {
         target,
         mtm,
     );
-    place(&use_accent, row_y(2), CONTROL_WIDTH - COLOR_WELL_WIDTH - 12.0);
+    place(&use_accent, row_y(3), CONTROL_WIDTH - COLOR_WELL_WIDTH - 12.0);
     let mut frame = use_accent.frame();
     frame.origin.x += COLOR_WELL_WIDTH + 12.0;
     use_accent.setFrame(frame);
     content.addSubview(&use_accent);
 
-    content.addSubview(&label("Option key", row_y(3), mtm));
+    content.addSubview(&label("Option key", row_y(4), mtm));
     let digit_hotkeys = checkbox(
         "Option+1–9 clicks taskbar icons",
         settings.digit_hotkeys,
@@ -489,7 +519,7 @@ pub fn show() {
         target,
         mtm,
     );
-    place(&digit_hotkeys, row_y(3), CONTROL_WIDTH);
+    place(&digit_hotkeys, row_y(4), CONTROL_WIDTH);
     content.addSubview(&digit_hotkeys);
 
     let option_tap = checkbox(
@@ -499,10 +529,10 @@ pub fn show() {
         target,
         mtm,
     );
-    place(&option_tap, row_y(4), CONTROL_WIDTH);
+    place(&option_tap, row_y(5), CONTROL_WIDTH);
     content.addSubview(&option_tap);
 
-    content.addSubview(&label("Hover", row_y(5), mtm));
+    content.addSubview(&label("Hover", row_y(6), mtm));
     let window_previews = checkbox(
         "Show window previews",
         settings.window_previews,
@@ -510,10 +540,10 @@ pub fn show() {
         target,
         mtm,
     );
-    place(&window_previews, row_y(5), CONTROL_WIDTH);
+    place(&window_previews, row_y(6), CONTROL_WIDTH);
     content.addSubview(&window_previews);
 
-    content.addSubview(&label("Dock", row_y(6), mtm));
+    content.addSubview(&label("Dock", row_y(7), mtm));
     let disable_dock = checkbox(
         "Never show the macOS Dock",
         settings.disable_dock,
@@ -521,7 +551,7 @@ pub fn show() {
         target,
         mtm,
     );
-    place(&disable_dock, row_y(6), CONTROL_WIDTH);
+    place(&disable_dock, row_y(7), CONTROL_WIDTH);
     content.addSubview(&disable_dock);
 
     window.center();
