@@ -142,6 +142,11 @@ define_class!(
             crate::settings::option_tap_changed(sender);
         }
 
+        #[unsafe(method(windowPreviewsChanged:))]
+        fn window_previews_changed(&self, sender: &NSButton) {
+            crate::settings::window_previews_changed(sender);
+        }
+
         #[unsafe(method(disableDockChanged:))]
         fn disable_dock_changed(&self, sender: &NSButton) {
             crate::settings::disable_dock_changed(sender);

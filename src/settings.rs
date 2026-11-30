@@ -65,6 +65,8 @@ pub struct Settings {
     pub option_tap: bool,
     /// sRGB components of the active/hover highlight, or `None` to follow the system accent.
     pub highlight: Option<(f64, f64, f64)>,
+    /// Hovering an icon shows a thumbnail of each of its windows, rather than a list of titles.
+    pub window_previews: bool,
     /// Keeps the native Dock from ever sliding in — see `apply_dock`.
     pub disable_dock: bool,
 }
@@ -77,6 +79,7 @@ impl Default for Settings {
             digit_hotkeys: true,
             option_tap: true,
             highlight: None,
+            window_previews: true,
             disable_dock: false,
         }
     }
@@ -132,6 +135,7 @@ fn load() -> Settings {
             }
             "digit_hotkeys" => settings.digit_hotkeys = value != "false",
             "option_tap" => settings.option_tap = value != "false",
+            "window_previews" => settings.window_previews = value != "false",
             "disable_dock" => settings.disable_dock = value == "true",
             "highlight" => {
                 let parts: Vec<f64> = value.split(',').filter_map(|p| p.trim().parse().ok()).collect();
@@ -152,12 +156,13 @@ fn save(settings: &Settings) {
         None => "accent".to_string(),
     };
     let contents = format!(
-        "opacity={}\nappearance={}\ndigit_hotkeys={}\noption_tap={}\nhighlight={}\ndisable_dock={}\n",
+        "opacity={}\nappearance={}\ndigit_hotkeys={}\noption_tap={}\nhighlight={}\nwindow_previews={}\ndisable_dock={}\n",
         settings.opacity,
         settings.appearance.key(),
         settings.digit_hotkeys,
         settings.option_tap,
         highlight,
+        settings.window_previews,
         settings.disable_dock,
     );
     let path = storage_path();
@@ -284,6 +289,11 @@ pub fn option_tap_changed(checkbox: &NSButton) {
     update(|s| s.option_tap = on);
 }
 
+pub fn window_previews_changed(checkbox: &NSButton) {
+    let on = checkbox.state() == NSControlStateValueOn;
+    update(|s| s.window_previews = on);
+}
+
 pub fn disable_dock_changed(checkbox: &NSButton) {
     let on = checkbox.state() == NSControlStateValueOn;
     // Applied here rather than from `apply_settings`, which runs on every settings change and
@@ -343,7 +353,7 @@ const LABEL_WIDTH: f64 = 130.0;
 const CONTROL_X: f64 = PADDING + LABEL_WIDTH;
 const CONTROL_WIDTH: f64 = WINDOW_WIDTH - CONTROL_X - PADDING;
 const COLOR_WELL_WIDTH: f64 = 44.0;
-const ROWS: usize = 6;
+const ROWS: usize = 7;
 
 fn label(text: &str, y: f64, mtm: MainThreadMarker) -> Retained<NSTextField> {
     let field = NSTextField::labelWithString(&NSString::from_str(text), mtm);
@@ -492,7 +502,18 @@ pub fn show() {
     place(&option_tap, row_y(4), CONTROL_WIDTH);
     content.addSubview(&option_tap);
 
-    content.addSubview(&label("Dock", row_y(5), mtm));
+    content.addSubview(&label("Hover", row_y(5), mtm));
+    let window_previews = checkbox(
+        "Show window previews",
+        settings.window_previews,
+        sel!(windowPreviewsChanged:),
+        target,
+        mtm,
+    );
+    place(&window_previews, row_y(5), CONTROL_WIDTH);
+    content.addSubview(&window_previews);
+
+    content.addSubview(&label("Dock", row_y(6), mtm));
     let disable_dock = checkbox(
         "Never show the macOS Dock",
         settings.disable_dock,
@@ -500,7 +521,7 @@ pub fn show() {
         target,
         mtm,
     );
-    place(&disable_dock, row_y(5), CONTROL_WIDTH);
+    place(&disable_dock, row_y(6), CONTROL_WIDTH);
     content.addSubview(&disable_dock);
 
     window.center();
