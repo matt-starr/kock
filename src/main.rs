@@ -7,6 +7,7 @@ mod hotkeys;
 mod hover_view;
 mod model;
 mod pins;
+mod previews;
 mod quit_on_close;
 mod settings;
 mod snap;
@@ -504,6 +505,9 @@ pub(crate) fn render_windows() {
         // rather than left to AppKit.
         let slot_keys: Vec<String> = slots.iter().map(|s| s.key.clone()).collect();
         hover_view::reconcile(&slot_keys);
+        let window_ids: Vec<u32> =
+            slots.iter().flat_map(|s| s.windows.iter().map(|w| w.window_id)).collect();
+        previews::retain_only(&window_ids);
 
         // `addSubview:` on a view already in the hierarchy just reorders it to the front
         // rather than adding a duplicate, so this keeps the clock above the window buttons

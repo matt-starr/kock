@@ -4,18 +4,30 @@ use objc2::rc::Retained;
 use objc2::{define_class, msg_send, sel, AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2::runtime::AnyObject;
 use objc2_app_kit::{
-    NSBackingStoreType, NSButton, NSEvent, NSMainMenuWindowLevel, NSPanel, NSTextAlignment,
-    NSTrackingArea, NSTrackingAreaOptions, NSUserInterfaceItemIdentification, NSView,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSBackingStoreType, NSButton, NSCellImagePosition, NSEvent, NSImage, NSImageScaling,
+    NSLineBreakMode, NSMainMenuWindowLevel, NSPanel, NSTextAlignment, NSTrackingArea,
+    NSTrackingAreaOptions, NSUserInterfaceItemIdentification, NSView, NSWindowCollectionBehavior,
+    NSWindowStyleMask,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
 use crate::taskbar::Slot;
-use crate::{taskbar, APPS_BUTTON, APPS_HOVER_SHADE, BUTTONS, BUTTON_TARGET, HOVER_SHADES, PANEL};
+use crate::{
+    previews, settings, taskbar, APPS_BUTTON, APPS_HOVER_SHADE, BUTTONS, BUTTON_TARGET,
+    HOVER_SHADES, PANEL,
+};
 
 const ROW_HEIGHT: f64 = 22.0;
 const ROW_WIDTH: f64 = 220.0;
 const ROW_PADDING: f64 = 4.0;
+
+// The preview popup: one tile per window, a thumbnail with the title underneath, laid out in a
+// grid that wraps before it would run off the side of the screen.
+const TILE_WIDTH: f64 = 200.0;
+const THUMB_HEIGHT: f64 = 120.0;
+const TILE_TITLE_HEIGHT: f64 = 20.0;
+const TILE_GAP: f64 = 8.0;
+const TILE_PADDING: f64 = 8.0;
 
 struct Popup {
     // The `Slot::key` of the icon this popup belongs to, not a bundle id — an app running twice
@@ -27,6 +39,9 @@ struct Popup {
     // hovering the icon that opened this" apart from "moved on entirely", without
     // re-deriving it.
     icon_frame_screen: NSRect,
+    // The preview tiles, each tagged with its window id, so a thumbnail that finishes capturing
+    // after the popup opened can find the tile it belongs to. Empty for the plain title list.
+    tiles: Vec<Retained<NSButton>>,
 }
 
 thread_local! {
@@ -218,13 +233,16 @@ fn show_or_update_popup(slot_key: &str, button: &NSButton) {
     }
     close_popup();
 
-    // Single-window (or zero-window, for a pinned app that isn't running) apps have nothing
-    // to choose between — a plain click on the icon already does the right thing. Resolved by
-    // key, so an app running twice lists only the windows of the instance being hovered.
+    // Resolved by key, so an app running twice lists only the windows of the instance being
+    // hovered.
     let Some(slot) = taskbar::slot_for_key(slot_key) else {
         return;
     };
-    if slot.windows.len() <= 1 {
+    let previews = settings::current().window_previews;
+    // A pinned app that isn't running has no windows to show either way. As a plain title
+    // list, a single window has nothing to choose between either — a click on the icon
+    // already does the right thing — but its preview is still worth seeing.
+    if slot.windows.len() < if previews { 1 } else { 2 } {
         return;
     }
 
@@ -233,14 +251,25 @@ fn show_or_update_popup(slot_key: &str, button: &NSButton) {
     };
     let mtm = MainThreadMarker::new().expect("must run on the main thread");
     let icon_frame_screen = main_panel.convertRectToScreen(button.frame());
+    let bar_frame = main_panel.frame();
 
-    let row_count = slot.windows.len();
+    let (columns, rows) = preview_grid(slot.windows.len(), bar_frame.size.width);
+    let size = if previews {
+        NSSize::new(
+            columns as f64 * (TILE_WIDTH + TILE_GAP) - TILE_GAP + TILE_PADDING * 2.0,
+            rows as f64 * (THUMB_HEIGHT + TILE_TITLE_HEIGHT + TILE_GAP) - TILE_GAP
+                + TILE_PADDING * 2.0,
+        )
+    } else {
+        NSSize::new(ROW_WIDTH, slot.windows.len() as f64 * ROW_HEIGHT + ROW_PADDING * 2.0)
+    };
+    // Lined up with the icon, but pulled back left where that would run past the screen's
+    // right edge — which a wide preview grid easily does from an icon near the clock.
+    let bar_right = bar_frame.origin.x + bar_frame.size.width;
+    let x = icon_frame_screen.origin.x.min(bar_right - size.width).max(bar_frame.origin.x);
     let panel_frame = NSRect::new(
-        NSPoint::new(
-            icon_frame_screen.origin.x,
-            icon_frame_screen.origin.y + icon_frame_screen.size.height,
-        ),
-        NSSize::new(ROW_WIDTH, row_count as f64 * ROW_HEIGHT + ROW_PADDING * 2.0),
+        NSPoint::new(x, icon_frame_screen.origin.y + icon_frame_screen.size.height),
+        size,
     );
 
     let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
@@ -266,7 +295,12 @@ fn show_or_update_popup(slot_key: &str, button: &NSButton) {
 
     let target = BUTTON_TARGET.with(|t| t.borrow().clone());
     let target: Option<&AnyObject> = target.as_deref().map(|t| t.as_ref());
-    add_title_rows(&popup_view, &slot, target, mtm);
+    let tiles = if previews {
+        add_preview_tiles(&popup_view, &slot, columns, target, mtm)
+    } else {
+        add_title_rows(&popup_view, &slot, target, mtm);
+        Vec::new()
+    };
 
     let tracking_area = unsafe {
         NSTrackingArea::initWithRect_options_owner_userInfo(
@@ -286,8 +320,21 @@ fn show_or_update_popup(slot_key: &str, button: &NSButton) {
             slot_key: slot_key.to_string(),
             panel: popup_panel,
             icon_frame_screen,
+            tiles,
         })
     });
+
+    if previews {
+        let window_ids = slot.windows.iter().map(|w| w.window_id).collect();
+        previews::capture(window_ids, NSSize::new(TILE_WIDTH, THUMB_HEIGHT), thumbnail_ready);
+    }
+}
+
+/// As many columns as fit across the screen, then as many rows as that takes.
+fn preview_grid(tile_count: usize, screen_width: f64) -> (usize, usize) {
+    let fit = ((screen_width - TILE_PADDING * 2.0 + TILE_GAP) / (TILE_WIDTH + TILE_GAP)) as usize;
+    let columns = tile_count.min(fit.max(1));
+    (columns, tile_count.div_ceil(columns))
 }
 
 /// Raises this exact window, unlike the icon's own identifier which holds a bundle id — see
@@ -315,4 +362,60 @@ fn add_title_rows(view: &NSView, slot: &Slot, target: Option<&AnyObject>, mtm: M
         wire_raise(&row, window.window_id, target);
         view.addSubview(&row);
     }
+}
+
+fn add_preview_tiles(
+    view: &NSView,
+    slot: &Slot,
+    columns: usize,
+    target: Option<&AnyObject>,
+    mtm: MainThreadMarker,
+) -> Vec<Retained<NSButton>> {
+    let rows = slot.windows.len().div_ceil(columns);
+    let tile_height = THUMB_HEIGHT + TILE_TITLE_HEIGHT;
+    // Shown until a fresh capture lands: the last thumbnail if there is one, else the app's
+    // icon — which is also all a window gets when Screen Recording hasn't been granted.
+    let icon = taskbar::icon_for(slot);
+    let mut tiles = Vec::new();
+    for (i, window) in slot.windows.iter().enumerate() {
+        let (row, column) = (i / columns, i % columns);
+        let rect = NSRect::new(
+            NSPoint::new(
+                TILE_PADDING + column as f64 * (TILE_WIDTH + TILE_GAP),
+                TILE_PADDING + (rows - 1 - row) as f64 * (tile_height + TILE_GAP),
+            ),
+            NSSize::new(TILE_WIDTH, tile_height),
+        );
+        let tile = NSButton::initWithFrame(NSButton::alloc(mtm), rect);
+        tile.setBordered(false);
+        tile.setImagePosition(NSCellImagePosition::ImageAbove);
+        tile.setImageScaling(NSImageScaling::ScaleProportionallyDown);
+        tile.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        tile.setTitle(&NSString::from_str(&window.title));
+        tile.setToolTip(Some(&NSString::from_str(&window.title)));
+        let image: Option<Retained<NSImage>> =
+            previews::cached(window.window_id).or_else(|| icon.clone());
+        tile.setImage(image.as_deref());
+        wire_raise(&tile, window.window_id, target);
+        view.addSubview(&tile);
+        tiles.push(tile);
+    }
+    tiles
+}
+
+/// Where `previews::capture` delivers each thumbnail. The popup may have closed, or moved on to
+/// another icon, by the time one arrives — then there's no tile with that id, and it's simply
+/// dropped (it's in the cache for next time regardless).
+fn thumbnail_ready(window_id: u32, image: Retained<NSImage>) {
+    POPUP.with(|p| {
+        let popup = p.borrow();
+        let Some(popup) = popup.as_ref() else {
+            return;
+        };
+        for tile in &popup.tiles {
+            if tile.tag() as u32 == window_id {
+                tile.setImage(Some(&image));
+            }
+        }
+    });
 }
