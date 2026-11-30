@@ -6,12 +6,13 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
 use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationOptions, NSBackingStoreType, NSBorderType, NSButton,
-    NSCellImagePosition, NSControl, NSControlTextDidChangeNotification, NSControlTextEditingDelegate,
-    NSFont, NSImage, NSImageScaling, NSMainMenuWindowLevel, NSPanel, NSRunningApplication,
+    NSApplication, NSApplicationActivationOptions, NSBackingStoreType, NSBorderType, NSBox,
+    NSBoxType, NSButton, NSCellImagePosition, NSColor, NSControl,
+    NSControlTextDidChangeNotification, NSControlTextEditingDelegate, NSFont, NSImage,
+    NSImageScaling, NSLineBreakMode, NSMainMenuWindowLevel, NSPanel, NSRunningApplication,
     NSScrollView, NSScrollerStyle, NSSearchField, NSSearchFieldDelegate, NSTextFieldDelegate,
-    NSTextView,
-    NSUserInterfaceItemIdentification, NSView, NSWindowCollectionBehavior,
+    NSTextView, NSUserInterfaceItemIdentification, NSView, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowCollectionBehavior,
     NSWindowDidResignKeyNotification, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
@@ -24,8 +25,8 @@ use crate::{taskbar, BUTTON_TARGET};
 // KDE Kickoff-style: a search field pinned above a scrollable icon grid, instead of the flat
 // alphabetical `NSMenu` this replaces — that couldn't host a live-filtered grid at all (menu
 // items don't do arbitrary layout well, and embedding a text field in one is unreliable).
-const PANEL_WIDTH: f64 = 420.0;
-const PANEL_PADDING: f64 = 10.0;
+const PANEL_WIDTH: f64 = 440.0;
+const PANEL_PADDING: f64 = 14.0;
 const SEARCH_HEIGHT: f64 = 28.0;
 const GRID_COLUMNS: usize = 5;
 // Reserved on the right of the grid for the vertical scrollbar — without it, the rightmost
@@ -34,8 +35,8 @@ const GRID_COLUMNS: usize = 5;
 // over their titles.
 const SCROLLBAR_GUTTER: f64 = 14.0;
 const CELL_WIDTH: f64 = (PANEL_WIDTH - PANEL_PADDING * 2.0 - SCROLLBAR_GUTTER) / GRID_COLUMNS as f64;
-const CELL_HEIGHT: f64 = 82.0;
-const CELL_PADDING: f64 = 4.0;
+const CELL_HEIGHT: f64 = 86.0;
+const CELL_PADDING: f64 = 5.0;
 const CELL_FONT_SIZE: f64 = 11.0;
 const VISIBLE_ROWS: usize = 4;
 const SCROLL_HEIGHT: f64 = CELL_HEIGHT * VISIBLE_ROWS as f64;
@@ -43,6 +44,8 @@ const PANEL_HEIGHT: f64 = PANEL_PADDING * 3.0 + SEARCH_HEIGHT + SCROLL_HEIGHT;
 
 struct MenuState {
     panel: Retained<AppsMenuPanel>,
+    blur: Retained<NSVisualEffectView>,
+    tint: Retained<NSBox>,
     grid_view: Retained<AppsGridView>,
     scroll_view: Retained<NSScrollView>,
     search_field: Retained<AppsSearchField>,
@@ -62,6 +65,16 @@ struct MenuState {
 
 thread_local! {
     static MENU: RefCell<Option<MenuState>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn apply_opacity() {
+    let opacity = crate::settings::current().calendar_opacity;
+    MENU.with(|m| {
+        if let Some(state) = m.borrow().as_ref() {
+            state.blur.setAlphaValue((opacity * 2.0).min(1.0));
+            state.tint.setAlphaValue((opacity * 2.0 - 1.0).max(0.0));
+        }
+    });
 }
 
 pub fn is_open() -> bool {
@@ -101,7 +114,7 @@ fn close_internal(restore_previous_app: bool) {
 
 /// A deliberate click on the permanent Applications button — same toggle convention as any
 /// other menu button (click again to dismiss) rather than requiring Escape or a stray click.
-pub fn show(button: &NSButton) {
+pub fn show(_button: &NSButton) {
     if is_open() {
         close();
         return;
@@ -115,13 +128,11 @@ pub fn show(button: &NSButton) {
     let Some(main_panel) = crate::PANEL.with(|p| p.borrow().clone()) else {
         return;
     };
-    let icon_frame_screen = main_panel.convertRectToScreen(button.frame());
+    let bar_frame = main_panel.frame();
 
+    // Flush with the screen's bottom-left corner, sitting directly on top of the bar.
     let panel_frame = NSRect::new(
-        NSPoint::new(
-            icon_frame_screen.origin.x,
-            icon_frame_screen.origin.y + icon_frame_screen.size.height,
-        ),
+        NSPoint::new(bar_frame.origin.x, bar_frame.origin.y + crate::BAR_HEIGHT),
         NSSize::new(PANEL_WIDTH, PANEL_HEIGHT),
     );
 
@@ -139,11 +150,31 @@ pub fn show(button: &NSButton) {
     panel.setHidesOnDeactivate(false);
     unsafe { panel.setReleasedWhenClosed(false) };
 
-    let content_view = NSView::initWithFrame(
-        NSView::alloc(mtm),
-        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(PANEL_WIDTH, PANEL_HEIGHT)),
-    );
+    // Same frosted-glass translucency as the bar and calendar popup.
+    panel.setOpaque(false);
+    panel.setBackgroundColor(Some(&NSColor::clearColor()));
+    panel.setHasShadow(false);
+
+    let bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(PANEL_WIDTH, PANEL_HEIGHT));
+    let content_view = NSView::initWithFrame(NSView::alloc(mtm), bounds);
     panel.setContentView(Some(&content_view));
+
+    let opacity = crate::settings::current().calendar_opacity;
+
+    let blur = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), bounds);
+    blur.setMaterial(NSVisualEffectMaterial::HUDWindow);
+    blur.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
+    blur.setState(NSVisualEffectState::Active);
+    blur.setAlphaValue((opacity * 2.0).min(1.0));
+    content_view.addSubview(&blur);
+
+    let tint = NSBox::initWithFrame(NSBox::alloc(mtm), bounds);
+    tint.setBoxType(NSBoxType::Custom);
+    tint.setBorderWidth(0.0);
+    tint.setCornerRadius(0.0);
+    tint.setFillColor(&NSColor::windowBackgroundColor());
+    tint.setAlphaValue((opacity * 2.0 - 1.0).max(0.0));
+    content_view.addSubview(&tint);
 
     let search_field = AppsSearchField::new(mtm);
     search_field.setFrame(NSRect::new(
@@ -205,6 +236,8 @@ pub fn show(button: &NSButton) {
 
     let state = MenuState {
         panel,
+        blur,
+        tint,
         grid_view,
         scroll_view,
         search_field,
@@ -278,8 +311,12 @@ fn make_cell(
     button.setBordered(false);
     button.setImagePosition(NSCellImagePosition::ImageAbove);
     button.setImageScaling(NSImageScaling::ScaleProportionallyDown);
+    // Keep titles on one truncated line so long app names don't wrap onto multiple lines and
+    // squeeze the icon smaller to make room.
+    button.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
     button.setFont(Some(&NSFont::systemFontOfSize(CELL_FONT_SIZE)));
     button.setTitle(&NSString::from_str(&app.name));
+    button.setToolTip(Some(&NSString::from_str(&app.name)));
     if let Some(icon) = icon_for(&app.bundle_id) {
         button.setImage(Some(&icon));
     }

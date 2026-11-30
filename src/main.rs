@@ -347,6 +347,7 @@ pub(crate) fn apply_settings() {
     settings::apply_appearance(mtm);
     apply_opacity();
     calendar::apply_opacity();
+    apps_menu::apply_opacity();
     // The icons' shading and indicators pick the highlight color up as they're rebuilt; the
     // Applications button's wash is permanent, so it's recolored in place.
     APPS_HOVER_SHADE.with(|s| {
