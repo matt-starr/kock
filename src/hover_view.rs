@@ -2,6 +2,7 @@ use std::cell::RefCell;
 
 use objc2::rc::Retained;
 use objc2::{define_class, msg_send, sel, AnyThread, MainThreadMarker, MainThreadOnly};
+use objc2::runtime::AnyObject;
 use objc2_app_kit::{
     NSBackingStoreType, NSButton, NSEvent, NSMainMenuWindowLevel, NSPanel, NSTextAlignment,
     NSTrackingArea, NSTrackingAreaOptions, NSUserInterfaceItemIdentification, NSView,
@@ -9,6 +10,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
+use crate::taskbar::Slot;
 use crate::{taskbar, APPS_BUTTON, APPS_HOVER_SHADE, BUTTONS, BUTTON_TARGET, HOVER_SHADES, PANEL};
 
 const ROW_HEIGHT: f64 = 22.0;
@@ -263,25 +265,8 @@ fn show_or_update_popup(slot_key: &str, button: &NSButton) {
     popup_panel.setContentView(Some(&popup_view));
 
     let target = BUTTON_TARGET.with(|t| t.borrow().clone());
-    for (i, window) in slot.windows.iter().enumerate() {
-        let y = (row_count - 1 - i) as f64 * ROW_HEIGHT + ROW_PADDING;
-        let rect = NSRect::new(
-            NSPoint::new(ROW_PADDING, y),
-            NSSize::new(ROW_WIDTH - ROW_PADDING * 2.0, ROW_HEIGHT),
-        );
-        let row = NSButton::initWithFrame(NSButton::alloc(mtm), rect);
-        row.setBordered(false);
-        row.setAlignment(NSTextAlignment::Left);
-        row.setTitle(&NSString::from_str(&window.title));
-        // Raises this exact window, unlike the icon's own identifier which holds a bundle id
-        // — see button_target.rs's `raiseWindow:`.
-        row.setTag(window.window_id as isize);
-        if let Some(target) = &target {
-            unsafe { row.setTarget(Some(target)) };
-            unsafe { row.setAction(Some(sel!(raiseWindow:))) };
-        }
-        popup_view.addSubview(&row);
-    }
+    let target: Option<&AnyObject> = target.as_deref().map(|t| t.as_ref());
+    add_title_rows(&popup_view, &slot, target, mtm);
 
     let tracking_area = unsafe {
         NSTrackingArea::initWithRect_options_owner_userInfo(
@@ -303,4 +288,31 @@ fn show_or_update_popup(slot_key: &str, button: &NSButton) {
             icon_frame_screen,
         })
     });
+}
+
+/// Raises this exact window, unlike the icon's own identifier which holds a bundle id — see
+/// button_target.rs's `raiseWindow:`.
+fn wire_raise(button: &NSButton, window_id: u32, target: Option<&AnyObject>) {
+    button.setTag(window_id as isize);
+    if let Some(target) = target {
+        unsafe { button.setTarget(Some(target)) };
+        unsafe { button.setAction(Some(sel!(raiseWindow:))) };
+    }
+}
+
+fn add_title_rows(view: &NSView, slot: &Slot, target: Option<&AnyObject>, mtm: MainThreadMarker) {
+    let row_count = slot.windows.len();
+    for (i, window) in slot.windows.iter().enumerate() {
+        let y = (row_count - 1 - i) as f64 * ROW_HEIGHT + ROW_PADDING;
+        let rect = NSRect::new(
+            NSPoint::new(ROW_PADDING, y),
+            NSSize::new(ROW_WIDTH - ROW_PADDING * 2.0, ROW_HEIGHT),
+        );
+        let row = NSButton::initWithFrame(NSButton::alloc(mtm), rect);
+        row.setBordered(false);
+        row.setAlignment(NSTextAlignment::Left);
+        row.setTitle(&NSString::from_str(&window.title));
+        wire_raise(&row, window.window_id, target);
+        view.addSubview(&row);
+    }
 }
