@@ -47,9 +47,13 @@ define_class!(
                     }
                 }
                 Some(slot) if !slot.windows.is_empty() => {
+                    crate::show_desktop::clear();
                     crate::model::raise(slot.windows[0].window_id);
                 }
-                Some(slot) => crate::taskbar::launch(&slot.bundle_id, slot.pid),
+                Some(slot) => {
+                    crate::show_desktop::clear();
+                    crate::taskbar::launch(&slot.bundle_id, slot.pid);
+                }
                 // The icon this click came from is no longer in the model — the app quit
                 // between the render and the click. Deliberately nothing rather than falling
                 // back to a launch: the key names an instance that's gone, and relaunching the
@@ -65,6 +69,7 @@ define_class!(
         // hanging open.
         #[unsafe(method(raiseWindow:))]
         fn raise_window(&self, sender: &NSButton) {
+            crate::show_desktop::clear();
             crate::model::raise(sender.tag() as u32);
             crate::hover_view::close_popup();
         }
@@ -102,6 +107,13 @@ define_class!(
         #[unsafe(method(showCalendar:))]
         fn show_calendar(&self, sender: &NSButton) {
             crate::calendar::show(sender);
+        }
+
+        // Wired up on the bottom-right Show Desktop strip (see main.rs) — toggles minimizing
+        // all visible windows vs restoring them, KDE-style.
+        #[unsafe(method(toggleShowDesktop:))]
+        fn toggle_show_desktop(&self, _sender: &NSButton) {
+            crate::show_desktop::toggle();
         }
 
         // Wired up on the bar's right-click menu and each icon's (see main.rs).
@@ -173,6 +185,7 @@ define_class!(
             };
             let bundle_id = bundle_id.to_string();
             crate::apps_menu::close_for_launch();
+            crate::show_desktop::clear();
             match crate::taskbar::slot_for_bundle_id(&bundle_id) {
                 Some(slot) if !slot.windows.is_empty() => {
                     crate::model::raise(slot.windows[0].window_id);

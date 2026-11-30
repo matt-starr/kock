@@ -14,7 +14,7 @@ use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use crate::taskbar::Slot;
 use crate::{
     previews, settings, taskbar, APPS_BUTTON, APPS_HOVER_SHADE, BUTTONS, BUTTON_TARGET,
-    HOVER_SHADES, PANEL,
+    HOVER_SHADES, PANEL, SHOW_DESKTOP_BUTTON, SHOW_DESKTOP_HOVER_SHADE,
 };
 
 const ROW_HEIGHT: f64 = 22.0;
@@ -113,6 +113,18 @@ fn is_apps_button(button: &NSButton) -> bool {
     APPS_BUTTON.with(|b| b.borrow().as_deref().is_some_and(|apps| apps == button))
 }
 
+fn set_show_desktop_hovered(hovered: bool) {
+    SHOW_DESKTOP_HOVER_SHADE.with(|s| {
+        if let Some(shade) = s.borrow().as_ref() {
+            shade.setHidden(!hovered);
+        }
+    });
+}
+
+fn is_show_desktop_button(button: &NSButton) -> bool {
+    SHOW_DESKTOP_BUTTON.with(|b| b.borrow().as_deref().is_some_and(|btn| btn == button))
+}
+
 pub fn close_popup() {
     POPUP.with(|p| {
         if let Some(popup) = p.borrow_mut().take() {
@@ -168,6 +180,8 @@ define_class!(
             // whose hover state isn't a slot key, and clearing an already-clear wash costs a
             // single `setHidden`.
             set_apps_hovered(false);
+            set_show_desktop_hovered(false);
+            crate::show_desktop::peek_end();
             maybe_close_popup();
         }
     }
@@ -192,6 +206,11 @@ impl HoverContentView {
         // hover popup to open and nothing to remember in HOVERED_KEY.
         if is_apps_button(button) {
             set_apps_hovered(true);
+            return;
+        }
+        if is_show_desktop_button(button) {
+            set_show_desktop_hovered(true);
+            crate::show_desktop::peek_start();
             return;
         }
         let Some(slot_key) = button_identifier(button) else {

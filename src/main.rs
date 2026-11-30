@@ -10,6 +10,7 @@ mod pins;
 mod previews;
 mod quit_on_close;
 mod settings;
+mod show_desktop;
 mod snap;
 mod taskbar;
 
@@ -49,6 +50,10 @@ const BUTTON_MARGIN: f64 = 2.0;
 const MAX_TITLE_CHARS: usize = 24;
 const CLOCK_WIDTH: f64 = 70.0;
 const CLOCK_FONT_SIZE: f64 = 15.0;
+// Square bottom-right corner button for KDE-style "Show Desktop" — runs flush to the
+// screen's bottom-right pixel so throwing the pointer into the corner always hits it.
+const SHOW_DESKTOP_WIDTH: f64 = BAR_HEIGHT;
+const SHOW_DESKTOP_SEPARATOR_INSET: f64 = 6.0;
 
 // Baked into the binary rather than loaded from a Resources dir at runtime, so a plain
 // `cargo run` works without a bundle. The .app's AppIcon.icns comes from kock-app.png, a
@@ -132,6 +137,12 @@ thread_local! {
     // The Applications button's own hover wash — permanent like the button it sits behind,
     // rather than living in HOVER_SHADES, which `render_windows` wipes every cycle.
     pub(crate) static APPS_HOVER_SHADE: RefCell<Option<Retained<NSBox>>> = const { RefCell::new(None) };
+    // The permanent bottom-right Show Desktop button and its visual layers.
+    pub(crate) static SHOW_DESKTOP_BUTTON: RefCell<Option<Retained<NSButton>>> = const { RefCell::new(None) };
+    pub(crate) static SHOW_DESKTOP_HOVER_SHADE: RefCell<Option<Retained<NSBox>>> = const { RefCell::new(None) };
+    static SHOW_DESKTOP_ACTIVE_SHADE: RefCell<Option<Retained<NSBox>>> = const { RefCell::new(None) };
+    static SHOW_DESKTOP_SEPARATOR: RefCell<Option<Retained<NSBox>>> = const { RefCell::new(None) };
+    static SHOW_DESKTOP_TRACKING_AREA: RefCell<Option<Retained<NSTrackingArea>>> = const { RefCell::new(None) };
     // The bar's two background layers, kept so the opacity setting can be re-applied live —
     // see `apply_opacity`.
     static BLUR: RefCell<Option<Retained<NSVisualEffectView>>> = const { RefCell::new(None) };
@@ -164,6 +175,46 @@ fn bar_frame(mtm: MainThreadMarker) -> NSRect {
     )
 }
 
+fn show_desktop_rects(bar_width: f64) -> (NSRect, NSRect, NSRect) {
+    let x = bar_width - SHOW_DESKTOP_WIDTH;
+    let button_rect = NSRect::new(NSPoint::new(x, 0.0), NSSize::new(SHOW_DESKTOP_WIDTH, BAR_HEIGHT));
+    let shade_rect = NSRect::new(
+        NSPoint::new(x + BUTTON_MARGIN, BUTTON_MARGIN),
+        NSSize::new(
+            SHOW_DESKTOP_WIDTH - BUTTON_MARGIN * 2.0,
+            BAR_HEIGHT - BUTTON_MARGIN * 2.0,
+        ),
+    );
+    let separator_rect = NSRect::new(
+        NSPoint::new(x, SHOW_DESKTOP_SEPARATOR_INSET),
+        NSSize::new(1.0, BAR_HEIGHT - SHOW_DESKTOP_SEPARATOR_INSET * 2.0),
+    );
+    (button_rect, shade_rect, separator_rect)
+}
+
+fn clock_x(bar_width: f64) -> f64 {
+    bar_width - SHOW_DESKTOP_WIDTH - CLOCK_WIDTH - BUTTON_MARGIN * 2.0
+}
+
+pub(crate) fn update_show_desktop_visual() {
+    let active = show_desktop::is_active();
+    SHOW_DESKTOP_ACTIVE_SHADE.with(|s| {
+        if let Some(shade) = s.borrow().as_ref() {
+            shade.setHidden(!active);
+        }
+    });
+    SHOW_DESKTOP_BUTTON.with(|b| {
+        if let Some(button) = b.borrow().as_ref() {
+            let tip = if active {
+                "Restore Windows"
+            } else {
+                "Show Desktop"
+            };
+            button.setToolTip(Some(&NSString::from_str(tip)));
+        }
+    });
+}
+
 // Re-applies the current main screen's frame to the panel and clock. Called on every
 // `NSApplicationDidChangeScreenParametersNotification` (not at startup — `main()` sets the
 // panel/clock frames directly while building them, then does its own explicit
@@ -184,9 +235,52 @@ fn relayout() {
         if let Some(field) = c.borrow().as_ref() {
             let height = field.frame().size.height;
             field.setFrameOrigin(NSPoint::new(
-                frame.size.width - CLOCK_WIDTH - BUTTON_MARGIN,
+                clock_x(frame.size.width),
                 (BAR_HEIGHT - height) / 2.0,
             ));
+        }
+    });
+    let (sd_button_rect, sd_shade_rect, sd_sep_rect) = show_desktop_rects(frame.size.width);
+    SHOW_DESKTOP_ACTIVE_SHADE.with(|s| {
+        if let Some(shade) = s.borrow().as_ref() {
+            shade.setFrame(sd_shade_rect);
+        }
+    });
+    SHOW_DESKTOP_HOVER_SHADE.with(|s| {
+        if let Some(shade) = s.borrow().as_ref() {
+            shade.setFrame(sd_shade_rect);
+        }
+    });
+    SHOW_DESKTOP_SEPARATOR.with(|s| {
+        if let Some(sep) = s.borrow().as_ref() {
+            sep.setFrame(sd_sep_rect);
+        }
+    });
+    SHOW_DESKTOP_BUTTON.with(|b| {
+        if let Some(button) = b.borrow().as_ref() {
+            button.setFrame(sd_button_rect);
+        }
+    });
+    PANEL.with(|p| {
+        if let Some(content_view) = p.borrow().as_ref().and_then(|panel| panel.contentView()) {
+            SHOW_DESKTOP_TRACKING_AREA.with(|t| {
+                let mut slot = t.borrow_mut();
+                if let Some(old) = slot.take() {
+                    content_view.removeTrackingArea(&old);
+                }
+                let area = unsafe {
+                    NSTrackingArea::initWithRect_options_owner_userInfo(
+                        NSTrackingArea::alloc(),
+                        sd_button_rect,
+                        NSTrackingAreaOptions::MouseEnteredAndExited
+                            | NSTrackingAreaOptions::ActiveAlways,
+                        Some(&content_view),
+                        None,
+                    )
+                };
+                content_view.addTrackingArea(&area);
+                *slot = Some(area);
+            });
         }
     });
 
@@ -257,6 +351,16 @@ pub(crate) fn apply_settings() {
     APPS_HOVER_SHADE.with(|s| {
         if let Some(shade) = s.borrow().as_ref() {
             shade.setFillColor(&settings::highlight_color().colorWithAlphaComponent(HOVER_SHADE_ALPHA));
+        }
+    });
+    SHOW_DESKTOP_HOVER_SHADE.with(|s| {
+        if let Some(shade) = s.borrow().as_ref() {
+            shade.setFillColor(&settings::highlight_color().colorWithAlphaComponent(HOVER_SHADE_ALPHA));
+        }
+    });
+    SHOW_DESKTOP_ACTIVE_SHADE.with(|s| {
+        if let Some(shade) = s.borrow().as_ref() {
+            shade.setFillColor(&settings::highlight_color().colorWithAlphaComponent(ACTIVE_SHADE_ALPHA));
         }
     });
     render_windows();
@@ -517,6 +621,26 @@ pub(crate) fn render_windows() {
                 content_view.addSubview(field);
             }
         });
+        SHOW_DESKTOP_ACTIVE_SHADE.with(|s| {
+            if let Some(shade) = s.borrow().as_ref() {
+                content_view.addSubview(shade);
+            }
+        });
+        SHOW_DESKTOP_HOVER_SHADE.with(|s| {
+            if let Some(shade) = s.borrow().as_ref() {
+                content_view.addSubview(shade);
+            }
+        });
+        SHOW_DESKTOP_SEPARATOR.with(|s| {
+            if let Some(sep) = s.borrow().as_ref() {
+                content_view.addSubview(sep);
+            }
+        });
+        SHOW_DESKTOP_BUTTON.with(|b| {
+            if let Some(button) = b.borrow().as_ref() {
+                content_view.addSubview(button);
+            }
+        });
     });
 }
 
@@ -682,7 +806,7 @@ fn main() {
     let clock_height = clock_field.frame().size.height;
     let clock_rect = NSRect::new(
         NSPoint::new(
-            panel_frame.size.width - CLOCK_WIDTH - BUTTON_MARGIN,
+            clock_x(panel_frame.size.width),
             (BAR_HEIGHT - clock_height) / 2.0,
         ),
         NSSize::new(CLOCK_WIDTH - BUTTON_MARGIN, clock_height),
@@ -690,6 +814,52 @@ fn main() {
     clock_field.setFrame(clock_rect);
     content_view.addSubview(&clock_field);
     CLOCK.with(|c| *c.borrow_mut() = Some(clock_field));
+
+    // The permanent bottom-right Show Desktop strip — flush against the screen's right edge
+    // so slamming the pointer into the corner hits it, with a thin divider separating it from
+    // the clock and active/hover shades matching the rest of the bar.
+    let (sd_button_rect, sd_shade_rect, sd_sep_rect) = show_desktop_rects(panel_frame.size.width);
+
+    let sd_active_shade = shade_box(mtm, sd_shade_rect, ACTIVE_SHADE_ALPHA);
+    sd_active_shade.setHidden(true);
+    content_view.addSubview(&sd_active_shade);
+    SHOW_DESKTOP_ACTIVE_SHADE.with(|s| *s.borrow_mut() = Some(sd_active_shade));
+
+    let sd_hover_shade = shade_box(mtm, sd_shade_rect, HOVER_SHADE_ALPHA);
+    sd_hover_shade.setHidden(true);
+    content_view.addSubview(&sd_hover_shade);
+    SHOW_DESKTOP_HOVER_SHADE.with(|s| *s.borrow_mut() = Some(sd_hover_shade));
+
+    let sd_separator = NSBox::initWithFrame(NSBox::alloc(mtm), sd_sep_rect);
+    sd_separator.setBoxType(NSBoxType::Custom);
+    sd_separator.setBorderWidth(0.0);
+    sd_separator.setCornerRadius(0.0);
+    sd_separator.setFillColor(&NSColor::separatorColor());
+    content_view.addSubview(&sd_separator);
+    SHOW_DESKTOP_SEPARATOR.with(|s| *s.borrow_mut() = Some(sd_separator));
+
+    let sd_button = NSButton::initWithFrame(NSButton::alloc(mtm), sd_button_rect);
+    sd_button.setBordered(false);
+    sd_button.setTitle(&NSString::from_str(""));
+    sd_button.setToolTip(Some(&NSString::from_str("Show Desktop")));
+    if let Some(target) = &target {
+        unsafe { sd_button.setTarget(Some(target)) };
+        unsafe { sd_button.setAction(Some(sel!(toggleShowDesktop:))) };
+    }
+    content_view.addSubview(&sd_button);
+    SHOW_DESKTOP_BUTTON.with(|b| *b.borrow_mut() = Some(sd_button));
+
+    let sd_tracking_area = unsafe {
+        NSTrackingArea::initWithRect_options_owner_userInfo(
+            NSTrackingArea::alloc(),
+            sd_button_rect,
+            NSTrackingAreaOptions::MouseEnteredAndExited | NSTrackingAreaOptions::ActiveAlways,
+            Some(&content_view),
+            None,
+        )
+    };
+    content_view.addTrackingArea(&sd_tracking_area);
+    SHOW_DESKTOP_TRACKING_AREA.with(|t| *t.borrow_mut() = Some(sd_tracking_area));
 
     // `orderFrontRegardless`, not `makeKeyAndOrderFront` — this is the whole point of the
     // spike: showing the panel must not steal key/focus from whatever the user was doing.

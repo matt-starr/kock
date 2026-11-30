@@ -104,7 +104,7 @@ pub fn start(on_update: fn()) {
 /// AXObserver notifications never carry their own re-read of state — they're the "hint that
 /// a refresh is due" half of the model. This runs one extra cycle immediately, alongside
 /// (not instead of) the regular timer.
-fn trigger_refresh_now() {
+pub(crate) fn trigger_refresh_now() {
     SCHEDULER.with(|s| {
         if let Some((ax_queue, _)) = s.borrow().as_ref() {
             run_cycle(ax_queue.clone());
@@ -319,6 +319,9 @@ unsafe extern "C" fn ax_observer_callback(
         // retains it before this returns since the actual correction runs asynchronously on
         // the AX queue.
         snap::maybe_correct(element);
+    }
+    if name == kAXWindowDeminiaturizedNotification || name == kAXWindowCreatedNotification {
+        crate::show_desktop::clear();
     }
     trigger_refresh_now();
 }
