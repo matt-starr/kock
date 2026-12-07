@@ -23,15 +23,16 @@ use objc2::{sel, AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDidChangeScreenParametersNotification,
     NSBackingStoreType, NSBox, NSBoxType, NSButton, NSCellImagePosition, NSColor,
-    NSFont, NSImage, NSImageScaling, NSMainMenuWindowLevel, NSMenu, NSMenuItem, NSPanel, NSScreen,
-    NSTextAlignment, NSTextField, NSTrackingArea, NSTrackingAreaOptions,
-    NSUserInterfaceItemIdentification, NSAutoresizingMaskOptions, NSVisualEffectBlendingMode,
-    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowCollectionBehavior,
-    NSWindowStyleMask,
+    NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSImageScaling,
+    NSMainMenuWindowLevel, NSMenu, NSMenuItem, NSMutableParagraphStyle, NSPanel,
+    NSParagraphStyleAttributeName, NSScreen, NSTextAlignment, NSTextField, NSTrackingArea,
+    NSTrackingAreaOptions, NSUserInterfaceItemIdentification, NSAutoresizingMaskOptions,
+    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
+    NSWindowCollectionBehavior, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    NSData, NSDate, NSDateFormatter, NSDateFormatterStyle, NSNotification, NSNotificationCenter,
-    NSPoint, NSRect, NSSize, NSString,
+    NSData, NSDate, NSDateFormatter, NSDateFormatterStyle, NSMutableAttributedString, NSNotification,
+    NSNotificationCenter, NSPoint, NSRange, NSRect, NSSize, NSString,
 };
 
 use button_target::ButtonTarget;
@@ -50,6 +51,8 @@ const BUTTON_MARGIN: f64 = 2.0;
 const MAX_TITLE_CHARS: usize = 24;
 const CLOCK_WIDTH: f64 = 70.0;
 const CLOCK_FONT_SIZE: f64 = 15.0;
+// The date sits under the time, so it's kept small and dimmed to stay secondary.
+const CLOCK_DATE_FONT_SIZE: f64 = 10.0;
 // Square bottom-right corner button for KDE-style "Show Desktop" — runs flush to the
 // screen's bottom-right pixel so throwing the pointer into the corner always hits it.
 const SHOW_DESKTOP_WIDTH: f64 = BAR_HEIGHT;
@@ -149,12 +152,42 @@ thread_local! {
     static TINT: RefCell<Option<Retained<NSBox>>> = const { RefCell::new(None) };
 }
 
-fn clock_text() -> Retained<NSString> {
-    NSDateFormatter::localizedStringFromDate_dateStyle_timeStyle(
-        &NSDate::now(),
+// The clock's two-line title: the time, then a short date ("Tue Dec 8") below it. It's one
+// attributed string rather than two views so the button's click area can cover both lines.
+fn clock_title() -> Retained<NSMutableAttributedString> {
+    let now = NSDate::now();
+    let time = NSDateFormatter::localizedStringFromDate_dateStyle_timeStyle(
+        &now,
         NSDateFormatterStyle::NoStyle,
         NSDateFormatterStyle::ShortStyle,
-    )
+    );
+    // A localized template rather than a fixed format, so the weekday/day/month order follows
+    // the user's region the same way the rest of the system does.
+    let date_formatter = NSDateFormatter::new();
+    date_formatter.setLocalizedDateFormatFromTemplate(&NSString::from_str("EEEMMMd"));
+    let date = date_formatter.stringFromDate(&now);
+
+    let time_len = time.length();
+    let text = NSString::from_str(&format!("{}\n{}", time, date));
+    let title = NSMutableAttributedString::initWithString(
+        NSMutableAttributedString::alloc(),
+        &text,
+    );
+
+    let paragraph = NSMutableParagraphStyle::new();
+    paragraph.setAlignment(NSTextAlignment::Center);
+    let whole = NSRange::new(0, text.length());
+    let date_range = NSRange::new(time_len + 1, date.length());
+    let time_font = NSFont::systemFontOfSize(CLOCK_FONT_SIZE);
+    let date_font = NSFont::systemFontOfSize(CLOCK_DATE_FONT_SIZE);
+    let date_color = NSColor::secondaryLabelColor();
+    unsafe {
+        title.addAttribute_value_range(NSParagraphStyleAttributeName, &paragraph, whole);
+        title.addAttribute_value_range(NSFontAttributeName, &time_font, whole);
+        title.addAttribute_value_range(NSFontAttributeName, &date_font, date_range);
+        title.addAttribute_value_range(NSForegroundColorAttributeName, &date_color, date_range);
+    }
+    title
 }
 
 fn bar_frame(mtm: MainThreadMarker) -> NSRect {
@@ -196,6 +229,15 @@ fn clock_x(bar_width: f64) -> f64 {
     bar_width - SHOW_DESKTOP_WIDTH - CLOCK_WIDTH - BUTTON_MARGIN * 2.0
 }
 
+// Spans the full bar height, so the whole column the clock occupies is clickable — not just the
+// text's own bounding box. Shared by the initial build and `relayout`.
+fn clock_rect(bar_width: f64) -> NSRect {
+    NSRect::new(
+        NSPoint::new(clock_x(bar_width), 0.0),
+        NSSize::new(CLOCK_WIDTH - BUTTON_MARGIN, BAR_HEIGHT),
+    )
+}
+
 pub(crate) fn update_show_desktop_visual() {
     let active = show_desktop::is_active();
     SHOW_DESKTOP_ACTIVE_SHADE.with(|s| {
@@ -233,11 +275,7 @@ fn relayout() {
     });
     CLOCK.with(|c| {
         if let Some(field) = c.borrow().as_ref() {
-            let height = field.frame().size.height;
-            field.setFrameOrigin(NSPoint::new(
-                clock_x(frame.size.width),
-                (BAR_HEIGHT - height) / 2.0,
-            ));
+            field.setFrame(clock_rect(frame.size.width));
         }
     });
     let (sd_button_rect, sd_shade_rect, sd_sep_rect) = show_desktop_rects(frame.size.width);
@@ -382,7 +420,7 @@ fn settings_menu_item(mtm: MainThreadMarker) -> Retained<NSMenuItem> {
 fn update_clock() {
     CLOCK.with(|c| {
         if let Some(field) = c.borrow().as_ref() {
-            field.setTitle(&clock_text());
+            field.setAttributedTitle(&clock_title());
         }
     });
 }
@@ -791,29 +829,16 @@ fn main() {
     };
     content_view.addTrackingArea(&apps_tracking_area);
 
-    let clock_field = NSButton::initWithFrame(NSButton::alloc(mtm), NSRect::ZERO);
+    let clock_field = NSButton::initWithFrame(
+        NSButton::alloc(mtm),
+        clock_rect(panel_frame.size.width),
+    );
     clock_field.setBordered(false);
-    clock_field.setTitle(&clock_text());
-    clock_field.setFont(Some(&NSFont::systemFontOfSize(CLOCK_FONT_SIZE)));
-    clock_field.setAlignment(NSTextAlignment::Right);
+    clock_field.setAttributedTitle(&clock_title());
     if let Some(target) = &target {
         unsafe { clock_field.setTarget(Some(target)) };
         unsafe { clock_field.setAction(Some(sel!(showCalendar:))) };
     }
-    // `sizeToFit` recomputes the height to match the font we just set, and that height is what
-    // we vertically center in the bar. Its width/origin get overwritten by the `setFrame`
-    // below, since we want a fixed column pinned to the right edge, not one that
-    // grows/shrinks with the current text.
-    clock_field.sizeToFit();
-    let clock_height = clock_field.frame().size.height;
-    let clock_rect = NSRect::new(
-        NSPoint::new(
-            clock_x(panel_frame.size.width),
-            (BAR_HEIGHT - clock_height) / 2.0,
-        ),
-        NSSize::new(CLOCK_WIDTH - BUTTON_MARGIN, clock_height),
-    );
-    clock_field.setFrame(clock_rect);
     content_view.addSubview(&clock_field);
     CLOCK.with(|c| *c.borrow_mut() = Some(clock_field));
 
