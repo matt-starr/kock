@@ -19,10 +19,11 @@ use std::ptr::NonNull;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
+use objc2::runtime::Bool;
 use objc2::{sel, AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDidChangeScreenParametersNotification,
-    NSBackingStoreType, NSBox, NSBoxType, NSButton, NSCellImagePosition, NSColor,
+    NSBackingStoreType, NSBezierPath, NSBox, NSBoxType, NSButton, NSCellImagePosition, NSColor,
     NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSImageScaling,
     NSMainMenuWindowLevel, NSMenu, NSMenuItem, NSMutableParagraphStyle, NSPanel,
     NSParagraphStyleAttributeName, NSScreen, NSTextAlignment, NSTextField, NSTrackingArea,
@@ -57,6 +58,11 @@ const CLOCK_DATE_FONT_SIZE: f64 = 10.0;
 // screen's bottom-right pixel so throwing the pointer into the corner always hits it.
 const SHOW_DESKTOP_WIDTH: f64 = BAR_HEIGHT;
 const SHOW_DESKTOP_SEPARATOR_INSET: f64 = 6.0;
+// The Show Desktop glyph: an outlined square with a line beneath it, like KDE Plasma's own
+// show-desktop icon. Drawn rather than loaded from a file so it can be a template image and take
+// the bar's text color.
+const SHOW_DESKTOP_ICON_SIZE: f64 = 20.0;
+const SHOW_DESKTOP_ICON_STROKE: f64 = 1.5;
 
 // Baked into the binary rather than loaded from a Resources dir at runtime, so a plain
 // `cargo run` works without a bundle. The .app's AppIcon.icns comes from kock-app.png, a
@@ -73,6 +79,43 @@ const APPS_ICON_SIZE: f64 = 32.0;
 fn apps_icon() -> Option<Retained<NSImage>> {
     let data = NSData::with_bytes(APPS_ICON_BYTES);
     NSImage::initWithData(NSImage::alloc(), &data)
+}
+
+fn show_desktop_icon() -> Retained<NSImage> {
+    let size = SHOW_DESKTOP_ICON_SIZE;
+    let stroke = SHOW_DESKTOP_ICON_STROKE;
+    let draw = RcBlock::new(move |_rect: NSRect| -> Bool {
+        // Drawn in black because it's a template image: AppKit tints it to the bar's text color
+        // (and to the pressed state) itself.
+        NSColor::blackColor().setStroke();
+        // Bottom-left origin. Strokes are centered on their paths, so the square is inset by
+        // half a stroke to keep its outline inside the icon's bounds.
+        let inset = stroke / 2.0;
+        let square = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+            NSRect::new(
+                NSPoint::new(inset, 6.5),
+                NSSize::new(size - inset * 2.0, 10.0),
+            ),
+            1.5,
+            1.5,
+        );
+        square.setLineWidth(stroke);
+        square.stroke();
+
+        let line = NSBezierPath::bezierPath();
+        line.moveToPoint(NSPoint::new(inset, 3.0));
+        line.lineToPoint(NSPoint::new(size - inset, 3.0));
+        line.setLineWidth(stroke);
+        line.stroke();
+        Bool::YES
+    });
+    let image = NSImage::imageWithSize_flipped_drawingHandler(
+        NSSize::new(size, size),
+        false,
+        &draw,
+    );
+    image.setTemplate(true);
+    image
 }
 // KDE-style "has a window" indicator: a thin bar along the top edge of the icon, drawn over
 // the button rather than carved out of its height, so the icon itself stays full-height and
@@ -868,6 +911,9 @@ fn main() {
     let sd_button = NSButton::initWithFrame(NSButton::alloc(mtm), sd_button_rect);
     sd_button.setBordered(false);
     sd_button.setTitle(&NSString::from_str(""));
+    sd_button.setImage(Some(&show_desktop_icon()));
+    sd_button.setImagePosition(NSCellImagePosition::ImageOnly);
+    sd_button.setImageScaling(NSImageScaling::ScaleNone);
     sd_button.setToolTip(Some(&NSString::from_str("Show Desktop")));
     if let Some(target) = &target {
         unsafe { sd_button.setTarget(Some(target)) };
