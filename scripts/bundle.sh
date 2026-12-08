@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# TCC (the Accessibility permission database) keys the grant to this exact
-# signing identity + this exact bundle path. Keep both fixed across rebuilds,
-# or you'll have to re-approve kock in System Settings > Privacy & Security
-# > Accessibility every single time.
-SIGNING_IDENTITY="taskbar-proto-dev"
+# Signs ad-hoc ("-") by default, so anyone can build without a certificate. The catch:
+# TCC (the Accessibility permission database) keys the grant to the code signature, and an
+# ad-hoc signature changes with every build, so you'd have to re-approve kock in System
+# Settings > Privacy & Security > Accessibility after every rebuild. To avoid that, create a
+# self-signed code-signing certificate in Keychain Access (Certificate Assistant > Create a
+# Certificate, type "Code Signing") and pass its name:
+#
+#     KOCK_SIGNING_IDENTITY="my-kock-cert" scripts/bundle.sh
+#
+# Keep that identity and the bundle path below fixed across rebuilds and the grant sticks.
+SIGNING_IDENTITY="${KOCK_SIGNING_IDENTITY:--}"
 APP_PATH="$HOME/Applications/kock.app"
 SERVICE="gui/$(id -u)/com.starryware.kock"
 
