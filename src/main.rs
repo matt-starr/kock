@@ -156,23 +156,23 @@ thread_local! {
     // explicitly (rather than clearing every subview of the content view) so permanent
     // corner widgets like `CLOCK` survive redraws instead of being wiped along with them.
     // `pub(crate)` so hover_view.rs can find and un/highlight a specific icon by pid.
-    pub(crate) static BUTTONS: RefCell<Vec<Retained<NSButton>>> = RefCell::new(Vec::new());
+    pub(crate) static BUTTONS: RefCell<Vec<Retained<NSButton>>> = const { RefCell::new(Vec::new()) };
     // The per-icon "has an open window" top bars — same teardown/rebuild treatment as BUTTONS.
-    static INDICATOR_BARS: RefCell<Vec<Retained<NSBox>>> = RefCell::new(Vec::new());
+    static INDICATOR_BARS: RefCell<Vec<Retained<NSBox>>> = const { RefCell::new(Vec::new()) };
     // The (at most one) active-app shading panel — same teardown/rebuild treatment as BUTTONS.
-    static ACTIVE_SHADES: RefCell<Vec<Retained<NSBox>>> = RefCell::new(Vec::new());
+    static ACTIVE_SHADES: RefCell<Vec<Retained<NSBox>>> = const { RefCell::new(Vec::new()) };
     // The per-icon hover wash panels — one per button, built hidden and index-aligned with
     // BUTTONS, so hover_view can flip the right one straight from a button's position rather
     // than rebuilding anything. Same teardown/rebuild treatment as BUTTONS.
-    pub(crate) static HOVER_SHADES: RefCell<Vec<Retained<NSBox>>> = RefCell::new(Vec::new());
+    pub(crate) static HOVER_SHADES: RefCell<Vec<Retained<NSBox>>> = const { RefCell::new(Vec::new()) };
     // The per-icon "multiple windows" plus badges — same teardown/rebuild treatment as
     // BUTTONS. Two views per badge: a round colored backdrop and the "+" text drawn over it.
-    static BADGE_CIRCLES: RefCell<Vec<Retained<NSBox>>> = RefCell::new(Vec::new());
-    static BADGES: RefCell<Vec<Retained<NSTextField>>> = RefCell::new(Vec::new());
+    static BADGE_CIRCLES: RefCell<Vec<Retained<NSBox>>> = const { RefCell::new(Vec::new()) };
+    static BADGES: RefCell<Vec<Retained<NSTextField>>> = const { RefCell::new(Vec::new()) };
     // The per-icon hover tracking areas that trigger `HoverContentView::mouseEntered:` — same
     // teardown/rebuild treatment as BUTTONS, since they're keyed to the icons' frames, which
     // move whenever the model changes.
-    static TRACKING_AREAS: RefCell<Vec<Retained<NSTrackingArea>>> = RefCell::new(Vec::new());
+    static TRACKING_AREAS: RefCell<Vec<Retained<NSTrackingArea>>> = const { RefCell::new(Vec::new()) };
     // A borderless button rather than a label so clicking it can pop the calendar (see
     // calendar.rs), KDE-style.
     static CLOCK: RefCell<Option<Retained<NSButton>>> = const { RefCell::new(None) };

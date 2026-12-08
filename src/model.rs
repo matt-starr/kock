@@ -38,17 +38,19 @@ pub struct WindowInfo {
     pub bundle_id: String,
     pub app_name: String,
     pub title: String,
-    pub subrole: String,
     pub minimized: bool,
 }
+
+// The serial queue AX work runs on, and the callback to run on the main thread after each
+// poll cycle publishes a fresh model.
+type Scheduler = (DispatchRetained<DispatchQueue>, fn());
 
 thread_local! {
     // Everything below is main-thread-only state: poll results always arrive via
     // `DispatchQueue::main().exec_async`, and observer setup/callbacks run on the main
     // thread too (see `ensure_observer`) — so plain `RefCell`s are enough, no locking.
     static CURRENT: RefCell<Vec<WindowInfo>> = const { RefCell::new(Vec::new()) };
-    static SCHEDULER: RefCell<Option<(DispatchRetained<DispatchQueue>, fn())>> =
-        const { RefCell::new(None) };
+    static SCHEDULER: RefCell<Option<Scheduler>> = const { RefCell::new(None) };
     static OBSERVERS: RefCell<HashMap<i32, ObserverHandle>> = RefCell::new(HashMap::new());
 }
 
@@ -423,7 +425,6 @@ fn poll_once() -> Vec<WindowInfo> {
                         bundle_id: bundle_id.clone(),
                         app_name: app_name.clone(),
                         title: ax::title(window).unwrap_or_default(),
-                        subrole: subrole.expect("is_real_window guarantees Some"),
                         minimized: ax::minimized(window),
                     });
                 }

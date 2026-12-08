@@ -297,7 +297,7 @@ fn content_box(image: &NSImage) -> Option<(f64, f64, f64)> {
             4,
             true,
             false,
-            unsafe { NSDeviceRGBColorSpace },
+            NSDeviceRGBColorSpace,
             0,
             0,
         )
