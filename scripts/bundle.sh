@@ -7,7 +7,7 @@ set -euo pipefail
 # > Accessibility every single time.
 SIGNING_IDENTITY="taskbar-proto-dev"
 APP_PATH="$HOME/Applications/kock.app"
-SERVICE="gui/$(id -u)/com.mattstarr.kock"
+SERVICE="gui/$(id -u)/com.starryware.kock"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 

@@ -88,7 +88,7 @@ pub fn current_grouped() -> Vec<AppWindows> {
 /// plain fn pointer (not a capturing closure) so it trivially satisfies the `Send + 'static`
 /// bounds GCD's async dispatch requires, no Rc/Arc gymnastics needed.
 pub fn start(on_update: fn()) {
-    let ax_queue = DispatchQueue::new("com.mattstarr.kock.ax", None);
+    let ax_queue = DispatchQueue::new("com.starryware.kock.ax", None);
     SCHEDULER.with(|s| *s.borrow_mut() = Some((ax_queue.clone(), on_update)));
 
     schedule_cycle(ax_queue);

@@ -4,12 +4,12 @@ set -euo pipefail
 # Installs the LaunchAgent that starts kock at login. RunAtLoad only, no
 # KeepAlive — it launches once when you log in and is otherwise left alone,
 # so it doesn't fight restarts during development (use
-# `launchctl kickstart -k gui/$(id -u)/com.mattstarr.kock`).
+# `launchctl kickstart -k gui/$(id -u)/com.starryware.kock`).
 #
 # The plist is generated here rather than shipped in the repo because it has to
 # point at the absolute path of the installed app, which depends on $HOME.
 
-LABEL="com.mattstarr.kock"
+LABEL="com.starryware.kock"
 APP_BINARY="$HOME/Applications/kock.app/Contents/MacOS/kock"
 DEST="$HOME/Library/LaunchAgents/$LABEL.plist"
 

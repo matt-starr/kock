@@ -5,7 +5,7 @@
 	<key>CFBundleExecutable</key>
 	<string>kock</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.mattstarr.kock</string>
+	<string>com.starryware.kock</string>
 	<key>CFBundleName</key>
 	<string>kock</string>
 	<key>CFBundleDisplayName</key>
