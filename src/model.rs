@@ -36,7 +36,6 @@ pub struct WindowInfo {
     pub window_id: u32,
     pub pid: i32,
     pub bundle_id: String,
-    pub app_name: String,
     pub title: String,
     pub minimized: bool,
 }
@@ -64,7 +63,6 @@ pub fn current() -> Vec<WindowInfo> {
 pub struct AppWindows {
     pub pid: i32,
     pub bundle_id: String,
-    pub app_name: String,
     pub windows: Vec<WindowInfo>,
 }
 
@@ -76,7 +74,6 @@ pub fn current_grouped() -> Vec<AppWindows> {
             None => groups.push(AppWindows {
                 pid: window.pid,
                 bundle_id: window.bundle_id.clone(),
-                app_name: window.app_name.clone(),
                 windows: vec![window],
             }),
         }
@@ -398,10 +395,6 @@ fn poll_once() -> Vec<WindowInfo> {
             continue;
         }
         let pid = app.processIdentifier();
-        let app_name = app
-            .localizedName()
-            .map(|s| s.to_string())
-            .unwrap_or_default();
         // The pin list persists across relaunches by bundle id, not pid — a pid is only ever
         // valid for the process's current lifetime.
         let bundle_id = app
@@ -423,7 +416,6 @@ fn poll_once() -> Vec<WindowInfo> {
                         window_id,
                         pid,
                         bundle_id: bundle_id.clone(),
-                        app_name: app_name.clone(),
                         title: ax::title(window).unwrap_or_default(),
                         minimized: ax::minimized(window),
                     });
@@ -465,7 +457,6 @@ mod tests {
             window_id: id,
             pid: 1,
             bundle_id: "com.example.app".to_string(),
-            app_name: "Example".to_string(),
             title: title.to_string(),
             minimized: false,
         }

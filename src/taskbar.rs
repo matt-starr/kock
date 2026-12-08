@@ -26,7 +26,6 @@ pub struct Slot {
     /// sibling happened to come first.
     pub key: String,
     pub bundle_id: String,
-    pub app_name: String,
     pub pid: Option<i32>,
     pub windows: Vec<WindowInfo>,
     pub pinned: bool,
@@ -72,7 +71,6 @@ pub fn slots() -> Vec<Slot> {
                 result.push(Slot {
                     key: slot_key(bundle_id, Some(group.pid)),
                     bundle_id: bundle_id.clone(),
-                    app_name: group.app_name.clone(),
                     pid: Some(group.pid),
                     windows: group.windows.clone(),
                     pinned: true,
@@ -81,7 +79,6 @@ pub fn slots() -> Vec<Slot> {
             None => result.push(Slot {
                 key: slot_key(bundle_id, None),
                 bundle_id: bundle_id.clone(),
-                app_name: display_name(bundle_id),
                 pid: None,
                 windows: Vec::new(),
                 pinned: true,
@@ -99,7 +96,6 @@ pub fn slots() -> Vec<Slot> {
                 // on an icon whose app is already pinned, where a click would unpin it.
                 pinned: pins::is_pinned(&group.bundle_id),
                 bundle_id: group.bundle_id,
-                app_name: group.app_name,
                 windows: group.windows,
                 pid: Some(group.pid),
             });
@@ -155,17 +151,6 @@ pub fn is_active(slot: &Slot) -> bool {
 pub fn app_url(bundle_id: &str) -> Option<Retained<NSURL>> {
     NSWorkspace::sharedWorkspace()
         .URLForApplicationWithBundleIdentifier(&NSString::from_str(bundle_id))
-}
-
-// SHOW_TITLES is off by default, so this only ever surfaces via the (rare) not-running pinned
-// icon's tooltip/title — good enough to just derive it from the app bundle's filename rather
-// than reading its Info.plist for a display name.
-fn display_name(bundle_id: &str) -> String {
-    app_url(bundle_id)
-        .and_then(|url| url.lastPathComponent())
-        .map(|name| name.to_string())
-        .map(|name| name.trim_end_matches(".app").to_string())
-        .unwrap_or_else(|| bundle_id.to_string())
 }
 
 thread_local! {

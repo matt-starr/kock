@@ -40,18 +40,11 @@ use objc2_foundation::{
 
 use button_target::ButtonTarget;
 
-// Easiest-possible config knob: flip and rebuild to bring titles back. Defaults off per
-// request — a real runtime toggle needs a trigger mechanism (global hotkey or a bar button)
-// that doesn't exist yet.
-const SHOW_TITLES: bool = false;
-
 // `pub(crate)` so `snap.rs` can compute where the bar's reserved strip sits without
 // duplicating the constant.
 pub(crate) const BAR_HEIGHT: f64 = 44.0;
-const BUTTON_WIDTH: f64 = 180.0;
 const ICON_BUTTON_WIDTH: f64 = 44.0;
 const BUTTON_MARGIN: f64 = 2.0;
-const MAX_TITLE_CHARS: usize = 24;
 const CLOCK_WIDTH: f64 = 70.0;
 const CLOCK_FONT_SIZE: f64 = 15.0;
 // The date sits under the time, so it's kept small and dimmed to stay secondary.
@@ -516,12 +509,6 @@ pub(crate) fn render_windows() {
             }
         });
 
-        let button_width = if SHOW_TITLES {
-            BUTTON_WIDTH
-        } else {
-            ICON_BUTTON_WIDTH
-        };
-
         let slots = taskbar::slots();
 
         let mut buttons = Vec::new();
@@ -534,13 +521,13 @@ pub(crate) fn render_windows() {
         // Reserves one icon-width at the left edge for the permanent Applications button,
         // which `main()` creates once and never rebuilds here.
         for (i, slot) in slots.iter().enumerate() {
-            let x = ICON_BUTTON_WIDTH + i as f64 * button_width;
+            let x = ICON_BUTTON_WIDTH + i as f64 * ICON_BUTTON_WIDTH;
             // The full icon-plus-padding square — both the icon's home and the entire
             // clickable/hoverable hit box, not just the icon's own visual bounds.
             let rect = NSRect::new(
                 NSPoint::new(x + BUTTON_MARGIN, BUTTON_MARGIN),
                 NSSize::new(
-                    button_width - BUTTON_MARGIN * 2.0,
+                    ICON_BUTTON_WIDTH - BUTTON_MARGIN * 2.0,
                     BAR_HEIGHT - BUTTON_MARGIN * 2.0,
                 ),
             );
@@ -551,15 +538,7 @@ pub(crate) fn render_windows() {
             // exactly the moment the pointer arrived. The hover wash below marks the icon
             // without touching its geometry.
             button.setBordered(false);
-            if SHOW_TITLES {
-                button.setTitle(&NSString::from_str(&truncate(
-                    &slot.app_name,
-                    MAX_TITLE_CHARS,
-                )));
-                button.setImagePosition(NSCellImagePosition::ImageLeft);
-            } else {
-                button.setImagePosition(NSCellImagePosition::ImageOnly);
-            }
+            button.setImagePosition(NSCellImagePosition::ImageOnly);
             button.setImageScaling(NSImageScaling::ScaleProportionallyDown);
             if let Some(icon) = taskbar::icon_for(slot) {
                 button.setImage(Some(&icon));
@@ -655,7 +634,7 @@ pub(crate) fn render_windows() {
                         x + BUTTON_MARGIN,
                         BAR_HEIGHT - BUTTON_MARGIN - INDICATOR_HEIGHT,
                     ),
-                    NSSize::new(button_width - BUTTON_MARGIN * 2.0, INDICATOR_HEIGHT),
+                    NSSize::new(ICON_BUTTON_WIDTH - BUTTON_MARGIN * 2.0, INDICATOR_HEIGHT),
                 );
                 let indicator_bar = NSBox::initWithFrame(NSBox::alloc(mtm), indicator_rect);
                 indicator_bar.setBoxType(NSBoxType::Custom);
@@ -675,7 +654,7 @@ pub(crate) fn render_windows() {
             if slot.windows.len() > 1 {
                 let badge_rect = NSRect::new(
                     NSPoint::new(
-                        x + (button_width - BADGE_SIZE) / 2.0,
+                        x + (ICON_BUTTON_WIDTH - BADGE_SIZE) / 2.0,
                         BUTTON_MARGIN + BADGE_Y_OFFSET,
                     ),
                     NSSize::new(BADGE_SIZE, BADGE_SIZE),
@@ -747,15 +726,6 @@ pub(crate) fn render_windows() {
             }
         });
     });
-}
-
-fn truncate(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_string();
-    }
-    let mut truncated: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-    truncated.push('…');
-    truncated
 }
 
 /// Redoes the startup work that needs Accessibility, for when it's granted after launch. The
