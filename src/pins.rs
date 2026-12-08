@@ -36,7 +36,7 @@ fn save(list: &[String]) {
 }
 
 /// Ordered bundle identifiers, oldest pin first — this order is exactly what the taskbar
-/// renders pinned icons in, per Matt's "stays in the order it was pinned, no matter what".
+/// renders pinned icons in: they stay in the order they were pinned, no matter what.
 pub fn pinned() -> Vec<String> {
     PINNED.with(|p| p.borrow_mut().get_or_insert_with(load).clone())
 }

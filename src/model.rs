@@ -439,7 +439,7 @@ fn poll_once() -> Vec<WindowInfo> {
 // Smallest an `AXUnknown` window can be and still count as real — see `is_real_window`.
 const MIN_UNKNOWN_WINDOW_SIZE: f64 = 100.0;
 
-// Learned from the Phase 1 axrecon logs, not guessed: a missing subrole (Finder's desktop
+// Learned from watching real apps' AX windows, not guessed: a missing subrole (Finder's desktop
 // window) and `AXUnknown` (kitty's phantom empty-title window alongside its real one) both
 // show up as clutter that isn't a real, raisable user window. But `AXUnknown` alone isn't
 // enough to reject on: apps that draw their own title bar (frameless Qt windows, e.g.

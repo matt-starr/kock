@@ -43,8 +43,8 @@ fn slot_key(bundle_id: &str, pid: Option<i32>) -> String {
     }
 }
 
-/// Pinned apps first, in the exact order they were pinned (per Matt's "no matter what" —
-/// this never reorders itself based on launch order, focus, or anything else), followed by
+/// Pinned apps first, in the exact order they were pinned (this never reorders itself based
+/// on launch order, focus, or anything else), followed by
 /// whatever's running without a pin of its own to sit under, in `current_grouped`'s existing
 /// stable order.
 ///

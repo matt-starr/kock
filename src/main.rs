@@ -800,8 +800,8 @@ fn main() {
     );
     panel.setHidesOnDeactivate(false);
     // We're constructing this window directly (no NSWindowController owns it), so without
-    // this it would free itself the moment anything ordered it out — nothing else in this
-    // spike holds a strong reference beyond `panel` itself living on main()'s stack.
+    // this it would free itself the moment anything ordered it out — nothing else
+    // holds a strong reference beyond `panel` itself living on main()'s stack.
     unsafe { panel.setReleasedWhenClosed(false) };
 
     // A custom subclass, not the panel's default content view — it overrides
@@ -964,8 +964,8 @@ fn main() {
     content_view.addTrackingArea(&sd_tracking_area);
     SHOW_DESKTOP_TRACKING_AREA.with(|t| *t.borrow_mut() = Some(sd_tracking_area));
 
-    // `orderFrontRegardless`, not `makeKeyAndOrderFront` — this is the whole point of the
-    // spike: showing the panel must not steal key/focus from whatever the user was doing.
+    // `orderFrontRegardless`, not `makeKeyAndOrderFront` — showing the bar must not steal
+    // key/focus from whatever the user was doing.
     panel.orderFrontRegardless();
 
     subscribe_screen_notifications();

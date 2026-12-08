@@ -16,7 +16,7 @@ define_class!(
     impl ButtonTarget {
         // NSButton's target/action requires a real Objective-C selector — there's no
         // block-based click API on NSButton the way there is for e.g. NSMenuItem, so this
-        // tiny delegate class is the one bit of genuine Objective-C subclassing Phase 3
+        // tiny delegate class is the one bit of genuine Objective-C subclassing the bar
         // needs. One shared instance of this class serves every button and menu item; each
         // click reads its own context back from the sender rather than from any state held
         // here.
