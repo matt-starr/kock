@@ -72,6 +72,8 @@ pub struct Settings {
     pub window_previews: bool,
     /// Keeps the native Dock from ever sliding in — see `apply_dock`.
     pub disable_dock: bool,
+    /// Closing an app's last window quits the app — see `quit_on_close`. On by default.
+    pub quit_on_close: bool,
 }
 
 impl Default for Settings {
@@ -85,6 +87,7 @@ impl Default for Settings {
             highlight: None,
             window_previews: true,
             disable_dock: false,
+            quit_on_close: true,
         }
     }
 }
@@ -150,6 +153,7 @@ fn parse(contents: &str) -> Settings {
             "option_tap" => settings.option_tap = value != "false",
             "window_previews" => settings.window_previews = value != "false",
             "disable_dock" => settings.disable_dock = value == "true",
+            "quit_on_close" => settings.quit_on_close = value != "false",
             "highlight" => {
                 let parts: Vec<f64> = value
                     .split(',')
@@ -172,7 +176,7 @@ fn serialize(settings: &Settings) -> String {
         None => "accent".to_string(),
     };
     format!(
-        "opacity={}\ncalendar_opacity={}\nappearance={}\ndigit_hotkeys={}\noption_tap={}\nhighlight={}\nwindow_previews={}\ndisable_dock={}\n",
+        "opacity={}\ncalendar_opacity={}\nappearance={}\ndigit_hotkeys={}\noption_tap={}\nhighlight={}\nwindow_previews={}\ndisable_dock={}\nquit_on_close={}\n",
         settings.opacity,
         settings.calendar_opacity,
         settings.appearance.key(),
@@ -181,6 +185,7 @@ fn serialize(settings: &Settings) -> String {
         highlight,
         settings.window_previews,
         settings.disable_dock,
+        settings.quit_on_close,
     )
 }
 
@@ -337,6 +342,11 @@ pub fn disable_dock_changed(checkbox: &NSButton) {
     apply_dock(on);
 }
 
+pub fn quit_on_close_changed(checkbox: &NSButton) {
+    let on = checkbox.state() == NSControlStateValueOn;
+    update(|s| s.quit_on_close = on);
+}
+
 pub fn highlight_changed(well: &NSColorWell) {
     let Some(color) = well
         .color()
@@ -395,7 +405,7 @@ const LABEL_WIDTH: f64 = 130.0;
 const CONTROL_X: f64 = PADDING + LABEL_WIDTH;
 const CONTROL_WIDTH: f64 = WINDOW_WIDTH - CONTROL_X - PADDING;
 const COLOR_WELL_WIDTH: f64 = 44.0;
-const ROWS: usize = 8;
+const ROWS: usize = 9;
 
 fn label(text: &str, y: f64, mtm: MainThreadMarker) -> Retained<NSTextField> {
     let field = NSTextField::labelWithString(&NSString::from_str(text), mtm);
@@ -599,6 +609,17 @@ pub fn show() {
     place(&disable_dock, row_y(7), CONTROL_WIDTH);
     content.addSubview(&disable_dock);
 
+    content.addSubview(&label("Windows", row_y(8), mtm));
+    let quit_on_close = checkbox(
+        "Quit apps when their last window closes",
+        settings.quit_on_close,
+        sel!(quitOnCloseChanged:),
+        target,
+        mtm,
+    );
+    place(&quit_on_close, row_y(8), CONTROL_WIDTH);
+    content.addSubview(&quit_on_close);
+
     window.center();
     #[allow(deprecated)]
     app.activateIgnoringOtherApps(true);
@@ -665,6 +686,14 @@ mod tests {
     }
 
     #[test]
+    fn quit_on_close_defaults_on_and_only_false_turns_it_off() {
+        assert!(Settings::default().quit_on_close);
+        assert!(parse("").quit_on_close);
+        assert!(parse("quit_on_close=maybe").quit_on_close);
+        assert!(!parse("quit_on_close=false").quit_on_close);
+    }
+
+    #[test]
     fn opacity_is_clamped_to_the_unit_range() {
         assert_eq!(parse("opacity=7").opacity, 1.0);
         assert_eq!(parse("opacity=-3").opacity, 0.0);
@@ -707,6 +736,7 @@ mod tests {
             highlight: Some((0.5, 0.25, 1.0)),
             window_previews: false,
             disable_dock: true,
+            quit_on_close: false,
         };
         let back = parse(&serialize(&original));
         assert_eq!(back.opacity, original.opacity);
@@ -717,5 +747,6 @@ mod tests {
         assert_eq!(back.highlight, original.highlight);
         assert_eq!(back.window_previews, original.window_previews);
         assert_eq!(back.disable_dock, original.disable_dock);
+        assert_eq!(back.quit_on_close, original.quit_on_close);
     }
 }

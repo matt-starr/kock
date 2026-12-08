@@ -169,6 +169,11 @@ define_class!(
             crate::settings::disable_dock_changed(sender);
         }
 
+        #[unsafe(method(quitOnCloseChanged:))]
+        fn quit_on_close_changed(&self, sender: &NSButton) {
+            crate::settings::quit_on_close_changed(sender);
+        }
+
         // Wired up per-cell on the Applications menu grid (see apps_menu.rs) — the bundle id
         // travels via `identifier`, same convention as the taskbar icons themselves, since
         // grid cells are plain `NSButton`s rather than `NSMenuItem`s. Closing the menu here

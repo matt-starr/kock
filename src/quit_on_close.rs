@@ -9,7 +9,7 @@ use core_foundation::string::{CFString, CFStringRef};
 use dispatch2::DispatchQueue;
 use objc2_app_kit::NSRunningApplication;
 
-use crate::{ax, model};
+use crate::{ax, model, settings};
 
 // Apps that must never be quit just for having no windows. Finder is the desktop itself —
 // quitting it only makes it relaunch, blanking the desktop icons in between.
@@ -48,7 +48,12 @@ unsafe extern "C" {
 /// the current Space, so switching Spaces empties it too, and Cmd-H hides windows without
 /// closing them. Everything is re-checked after `GRACE` before quitting — see
 /// `still_has_windows` and `quit_if_windowless`.
+///
+/// Does nothing when the "Quit apps when their last window closes" setting is off.
 pub fn windows_gone(pid: i32) {
+    if !settings::current().quit_on_close {
+        return;
+    }
     let _ = DispatchQueue::main().after(
         GRACE
             .try_into()
@@ -64,6 +69,10 @@ pub fn windows_gone(pid: i32) {
 }
 
 fn quit_if_windowless(pid: i32) {
+    // Re-checked here as well: the setting can be switched off during the grace period.
+    if !settings::current().quit_on_close {
+        return;
+    }
     let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) else {
         return;
     };
