@@ -8,16 +8,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::runtime::Sel;
-use objc2::{sel, MainThreadMarker, MainThreadOnly};
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSApplication,
-    NSApplicationActivationOptions, NSBackingStoreType, NSButton, NSColor, NSColorSpace,
-    NSColorPanel, NSColorWell, NSColorWellStyle, NSControlStateValueOff, NSControlStateValueOn,
+    NSApplicationActivationOptions, NSBackingStoreType, NSButton, NSColor, NSColorPanel,
+    NSColorSpace, NSColorWell, NSColorWellStyle, NSControlStateValueOff, NSControlStateValueOn,
     NSRunningApplication, NSSegmentSwitchTracking, NSSegmentedControl, NSSlider, NSTextField,
-    NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
-    NSWindowWillCloseNotification, NSWorkspace,
+    NSView, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask, NSWindowWillCloseNotification,
+    NSWorkspace,
 };
 use objc2_foundation::{
     NSArray, NSNotification, NSNotificationCenter, NSObjectProtocol, NSPoint, NSRect, NSSize,
@@ -147,7 +147,10 @@ fn load() -> Settings {
             "window_previews" => settings.window_previews = value != "false",
             "disable_dock" => settings.disable_dock = value == "true",
             "highlight" => {
-                let parts: Vec<f64> = value.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+                let parts: Vec<f64> = value
+                    .split(',')
+                    .filter_map(|p| p.trim().parse().ok())
+                    .collect();
                 settings.highlight = match parts[..] {
                     [r, g, b] => Some((r, g, b)),
                     _ => None,
@@ -238,7 +241,10 @@ const DOCK_HIDDEN_DELAY: &str = "1000";
 
 fn defaults(args: &[&str]) -> Option<String> {
     let output = Command::new("/usr/bin/defaults").args(args).output().ok()?;
-    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 /// Rewrites the Dock's preferences to match `disable`, then restarts it so they take effect
@@ -247,7 +253,13 @@ fn apply_dock(disable: bool) {
     std::thread::spawn(move || {
         if disable {
             defaults(&["write", "com.apple.dock", "autohide", "-bool", "true"]);
-            defaults(&["write", "com.apple.dock", "autohide-delay", "-float", DOCK_HIDDEN_DELAY]);
+            defaults(&[
+                "write",
+                "com.apple.dock",
+                "autohide-delay",
+                "-float",
+                DOCK_HIDDEN_DELAY,
+            ]);
         } else {
             // Back to the stock reveal delay. Auto-hide itself stays on, since the bar still
             // covers the strip the Dock would otherwise sit in.
@@ -266,8 +278,8 @@ pub fn reconcile_dock() {
     }
     std::thread::spawn(|| {
         let delay = defaults(&["read", "com.apple.dock", "autohide-delay"]);
-        let delay_ok = delay.and_then(|d| d.parse::<f64>().ok())
-            == DOCK_HIDDEN_DELAY.parse::<f64>().ok();
+        let delay_ok =
+            delay.and_then(|d| d.parse::<f64>().ok()) == DOCK_HIDDEN_DELAY.parse::<f64>().ok();
         let autohide_ok = defaults(&["read", "com.apple.dock", "autohide"]).as_deref() == Some("1");
         if !(delay_ok && autohide_ok) {
             apply_dock(true);
@@ -318,10 +330,17 @@ pub fn disable_dock_changed(checkbox: &NSButton) {
 }
 
 pub fn highlight_changed(well: &NSColorWell) {
-    let Some(color) = well.color().colorUsingColorSpace(&NSColorSpace::sRGBColorSpace()) else {
+    let Some(color) = well
+        .color()
+        .colorUsingColorSpace(&NSColorSpace::sRGBColorSpace())
+    else {
         return;
     };
-    let rgb = (color.redComponent(), color.greenComponent(), color.blueComponent());
+    let rgb = (
+        color.redComponent(),
+        color.greenComponent(),
+        color.blueComponent(),
+    );
     update(|s| s.highlight = Some(rgb));
     // Picking a color is an explicit choice to stop following the accent.
     WINDOW.with(|w| {
@@ -398,9 +417,18 @@ fn checkbox(
     mtm: MainThreadMarker,
 ) -> Retained<NSButton> {
     let checkbox = unsafe {
-        NSButton::checkboxWithTitle_target_action(&NSString::from_str(title), target, Some(action), mtm)
+        NSButton::checkboxWithTitle_target_action(
+            &NSString::from_str(title),
+            target,
+            Some(action),
+            mtm,
+        )
     };
-    checkbox.setState(if on { NSControlStateValueOn } else { NSControlStateValueOff });
+    checkbox.setState(if on {
+        NSControlStateValueOn
+    } else {
+        NSControlStateValueOff
+    });
     checkbox
 }
 
@@ -472,8 +500,10 @@ pub fn show() {
     content.addSubview(&calendar_slider);
 
     content.addSubview(&label("Appearance", row_y(2), mtm));
-    let labels: Vec<Retained<NSString>> =
-        Appearance::ALL.iter().map(|a| NSString::from_str(a.label())).collect();
+    let labels: Vec<Retained<NSString>> = Appearance::ALL
+        .iter()
+        .map(|a| NSString::from_str(a.label()))
+        .collect();
     let segments = unsafe {
         NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
             &NSArray::from_retained_slice(&labels),
@@ -483,7 +513,10 @@ pub fn show() {
             mtm,
         )
     };
-    let selected = Appearance::ALL.iter().position(|a| *a == settings.appearance).unwrap_or(0);
+    let selected = Appearance::ALL
+        .iter()
+        .position(|a| *a == settings.appearance)
+        .unwrap_or(0);
     segments.setSelectedSegment(selected as isize);
     place(&segments, row_y(2), CONTROL_WIDTH);
     content.addSubview(&segments);
@@ -505,7 +538,11 @@ pub fn show() {
         target,
         mtm,
     );
-    place(&use_accent, row_y(3), CONTROL_WIDTH - COLOR_WELL_WIDTH - 12.0);
+    place(
+        &use_accent,
+        row_y(3),
+        CONTROL_WIDTH - COLOR_WELL_WIDTH - 12.0,
+    );
     let mut frame = use_accent.frame();
     frame.origin.x += COLOR_WELL_WIDTH + 12.0;
     use_accent.setFrame(frame);
@@ -571,7 +608,9 @@ pub fn show() {
     });
 }
 
-fn subscribe_close_notification(window: &NSWindow) -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
+fn subscribe_close_notification(
+    window: &NSWindow,
+) -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
     let block = RcBlock::new(move |_note: NonNull<NSNotification>| {
         // Deferred: this fires from inside the window's own `close`, and dropping our last
         // reference to it mid-call isn't something to lean on.

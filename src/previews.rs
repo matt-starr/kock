@@ -4,8 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
-use objc2::rc::Retained;
 use objc2::AnyThread;
+use objc2::rc::Retained;
 use objc2_app_kit::NSImage;
 use objc2_core_foundation::Type;
 use objc2_core_graphics::{CGImage, CGPreflightScreenCaptureAccess, CGRequestScreenCaptureAccess};
@@ -54,16 +54,18 @@ pub fn capture(window_ids: Vec<u32>, max_size: NSSize, deliver: fn(u32, Retained
         return;
     }
 
-    let handler = RcBlock::new(move |content: *mut SCShareableContent, _error: *mut NSError| {
-        let Some(content) = (unsafe { content.as_ref() }) else {
-            return;
-        };
-        for window in unsafe { content.windows() }.iter() {
-            if window_ids.contains(&unsafe { window.windowID() }) {
-                capture_window(&window, max_size, deliver);
+    let handler = RcBlock::new(
+        move |content: *mut SCShareableContent, _error: *mut NSError| {
+            let Some(content) = (unsafe { content.as_ref() }) else {
+                return;
+            };
+            for window in unsafe { content.windows() }.iter() {
+                if window_ids.contains(&unsafe { window.windowID() }) {
+                    capture_window(&window, max_size, deliver);
+                }
             }
-        }
-    });
+        },
+    );
     // Off-screen windows included: a window on another Space is still worth a fresh picture.
     unsafe {
         SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(

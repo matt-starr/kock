@@ -1,12 +1,11 @@
 use std::ffi::c_void;
 
 use accessibility_sys::{
-    kAXErrorNoValue, kAXErrorSuccess, kAXMinimizedAttribute,
-    kAXPositionAttribute, kAXRaiseAction, kAXSizeAttribute, kAXSubroleAttribute,
-    kAXTitleAttribute, kAXValueTypeCGPoint, kAXValueTypeCGSize, kAXWindowsAttribute,
-    AXError, AXUIElementCopyAttributeValue, AXUIElementCreateApplication,
-    AXUIElementPerformAction, AXUIElementRef, AXUIElementSetAttributeValue, AXValueCreate,
-    AXValueGetValue, AXValueRef, AXValueType,
+    AXError, AXUIElementCopyAttributeValue, AXUIElementCreateApplication, AXUIElementPerformAction,
+    AXUIElementRef, AXUIElementSetAttributeValue, AXValueCreate, AXValueGetValue, AXValueRef,
+    AXValueType, kAXErrorNoValue, kAXErrorSuccess, kAXMinimizedAttribute, kAXPositionAttribute,
+    kAXRaiseAction, kAXSizeAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXValueTypeCGPoint,
+    kAXValueTypeCGSize, kAXWindowsAttribute,
 };
 use core_foundation::base::{CFType, TCFType};
 use core_foundation::boolean::CFBoolean;
@@ -121,7 +120,11 @@ pub fn set_minimized(window_element: AXUIElementRef, minimized: bool) {
 // plain number/string like the other attributes here — `AXValueGetValue` unpacks it into the
 // raw C struct. `CGPoint`/`CGSize` are `#[repr(C)]` with the same field layout Quartz expects,
 // so writing straight into a `&mut T` via a `*mut c_void` is safe.
-fn read_ax_value<T: Default>(element: AXUIElementRef, attribute: &str, value_type: AXValueType) -> Option<T> {
+fn read_ax_value<T: Default>(
+    element: AXUIElementRef,
+    attribute: &str,
+    value_type: AXValueType,
+) -> Option<T> {
     let wrapped = copy_attribute(element, attribute).ok()?;
     let ax_value = wrapped.as_concrete_TypeRef() as AXValueRef;
     let mut out = T::default();
@@ -136,7 +139,11 @@ fn set_ax_value<T>(element: AXUIElementRef, attribute: &str, value_type: AXValue
     }
     let attr_name = CFString::new(attribute);
     unsafe {
-        AXUIElementSetAttributeValue(element, attr_name.as_concrete_TypeRef(), ax_value as CFTypeRef);
+        AXUIElementSetAttributeValue(
+            element,
+            attr_name.as_concrete_TypeRef(),
+            ax_value as CFTypeRef,
+        );
         CFRelease(ax_value as CFTypeRef);
     }
 }
@@ -146,7 +153,8 @@ fn set_ax_value<T>(element: AXUIElementRef, attribute: &str, value_type: AXValue
 /// y-up convention the rest of this app's own UI layout uses. Easy to flip a sign here by
 /// accident; there's no compiler check for it, only reasoning it through each time.
 pub fn frame(window_element: AXUIElementRef) -> Option<(CGPoint, CGSize)> {
-    let position = read_ax_value::<CGPoint>(window_element, kAXPositionAttribute, kAXValueTypeCGPoint)?;
+    let position =
+        read_ax_value::<CGPoint>(window_element, kAXPositionAttribute, kAXValueTypeCGPoint)?;
     let size = read_ax_value::<CGSize>(window_element, kAXSizeAttribute, kAXValueTypeCGSize)?;
     Some((position, size))
 }
@@ -154,7 +162,12 @@ pub fn frame(window_element: AXUIElementRef) -> Option<(CGPoint, CGSize)> {
 // Blocking IPC into the target app, same as every other function in this module — callers
 // must run this on the AX serial queue, never the main thread.
 pub fn set_frame(window_element: AXUIElementRef, position: CGPoint, size: CGSize) {
-    set_ax_value(window_element, kAXPositionAttribute, kAXValueTypeCGPoint, &position);
+    set_ax_value(
+        window_element,
+        kAXPositionAttribute,
+        kAXValueTypeCGPoint,
+        &position,
+    );
     set_ax_value(window_element, kAXSizeAttribute, kAXValueTypeCGSize, &size);
 }
 

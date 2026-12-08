@@ -21,20 +21,21 @@ use std::ptr::NonNull;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::Bool;
-use objc2::{sel, AnyThread, MainThreadMarker, MainThreadOnly};
+use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDidChangeScreenParametersNotification,
+    NSApplication, NSApplicationActivationPolicy,
+    NSApplicationDidChangeScreenParametersNotification, NSAutoresizingMaskOptions,
     NSBackingStoreType, NSBezierPath, NSBox, NSBoxType, NSButton, NSCellImagePosition, NSColor,
     NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage, NSImageScaling,
     NSMainMenuWindowLevel, NSMenu, NSMenuItem, NSMutableParagraphStyle, NSPanel,
     NSParagraphStyleAttributeName, NSScreen, NSTextAlignment, NSTextField, NSTrackingArea,
-    NSTrackingAreaOptions, NSUserInterfaceItemIdentification, NSAutoresizingMaskOptions,
-    NSVisualEffectBlendingMode, NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSTrackingAreaOptions, NSUserInterfaceItemIdentification, NSVisualEffectBlendingMode,
+    NSVisualEffectMaterial, NSVisualEffectState, NSVisualEffectView, NSWindowCollectionBehavior,
+    NSWindowStyleMask,
 };
 use objc2_foundation::{
-    NSData, NSDate, NSDateFormatter, NSDateFormatterStyle, NSMutableAttributedString, NSNotification,
-    NSNotificationCenter, NSPoint, NSRange, NSRect, NSSize, NSString,
+    NSData, NSDate, NSDateFormatter, NSDateFormatterStyle, NSMutableAttributedString,
+    NSNotification, NSNotificationCenter, NSPoint, NSRange, NSRect, NSSize, NSString,
 };
 
 use button_target::ButtonTarget;
@@ -110,11 +111,8 @@ fn show_desktop_icon() -> Retained<NSImage> {
         line.stroke();
         Bool::YES
     });
-    let image = NSImage::imageWithSize_flipped_drawingHandler(
-        NSSize::new(size, size),
-        false,
-        &draw,
-    );
+    let image =
+        NSImage::imageWithSize_flipped_drawingHandler(NSSize::new(size, size), false, &draw);
     image.setTemplate(true);
     image
 }
@@ -213,10 +211,8 @@ fn clock_title() -> Retained<NSMutableAttributedString> {
 
     let time_len = time.length();
     let text = NSString::from_str(&format!("{}\n{}", time, date));
-    let title = NSMutableAttributedString::initWithString(
-        NSMutableAttributedString::alloc(),
-        &text,
-    );
+    let title =
+        NSMutableAttributedString::initWithString(NSMutableAttributedString::alloc(), &text);
 
     let paragraph = NSMutableParagraphStyle::new();
     paragraph.setAlignment(NSTextAlignment::Center);
@@ -241,10 +237,7 @@ fn bar_frame(mtm: MainThreadMarker) -> NSRect {
     // `screens()[0]` is guaranteed by Apple's docs to always be the display with the menu
     // bar — i.e. the actual primary display from System Settings > Displays — regardless of
     // where the user's attention currently is.
-    let screen = NSScreen::screens(mtm)
-        .iter()
-        .next()
-        .expect("no screens");
+    let screen = NSScreen::screens(mtm).iter().next().expect("no screens");
     let screen_frame = screen.frame();
     NSRect::new(
         NSPoint::new(screen_frame.origin.x, screen_frame.origin.y),
@@ -254,7 +247,10 @@ fn bar_frame(mtm: MainThreadMarker) -> NSRect {
 
 fn show_desktop_rects(bar_width: f64) -> (NSRect, NSRect, NSRect) {
     let x = bar_width - SHOW_DESKTOP_WIDTH;
-    let button_rect = NSRect::new(NSPoint::new(x, 0.0), NSSize::new(SHOW_DESKTOP_WIDTH, BAR_HEIGHT));
+    let button_rect = NSRect::new(
+        NSPoint::new(x, 0.0),
+        NSSize::new(SHOW_DESKTOP_WIDTH, BAR_HEIGHT),
+    );
     let shade_rect = NSRect::new(
         NSPoint::new(x + BUTTON_MARGIN, BUTTON_MARGIN),
         NSSize::new(
@@ -434,17 +430,23 @@ pub(crate) fn apply_settings() {
     // Applications button's wash is permanent, so it's recolored in place.
     APPS_HOVER_SHADE.with(|s| {
         if let Some(shade) = s.borrow().as_ref() {
-            shade.setFillColor(&settings::highlight_color().colorWithAlphaComponent(HOVER_SHADE_ALPHA));
+            shade.setFillColor(
+                &settings::highlight_color().colorWithAlphaComponent(HOVER_SHADE_ALPHA),
+            );
         }
     });
     SHOW_DESKTOP_HOVER_SHADE.with(|s| {
         if let Some(shade) = s.borrow().as_ref() {
-            shade.setFillColor(&settings::highlight_color().colorWithAlphaComponent(HOVER_SHADE_ALPHA));
+            shade.setFillColor(
+                &settings::highlight_color().colorWithAlphaComponent(HOVER_SHADE_ALPHA),
+            );
         }
     });
     SHOW_DESKTOP_ACTIVE_SHADE.with(|s| {
         if let Some(shade) = s.borrow().as_ref() {
-            shade.setFillColor(&settings::highlight_color().colorWithAlphaComponent(ACTIVE_SHADE_ALPHA));
+            shade.setFillColor(
+                &settings::highlight_color().colorWithAlphaComponent(ACTIVE_SHADE_ALPHA),
+            );
         }
     });
     render_windows();
@@ -514,7 +516,11 @@ pub(crate) fn render_windows() {
             }
         });
 
-        let button_width = if SHOW_TITLES { BUTTON_WIDTH } else { ICON_BUTTON_WIDTH };
+        let button_width = if SHOW_TITLES {
+            BUTTON_WIDTH
+        } else {
+            ICON_BUTTON_WIDTH
+        };
 
         let slots = taskbar::slots();
 
@@ -533,7 +539,10 @@ pub(crate) fn render_windows() {
             // clickable/hoverable hit box, not just the icon's own visual bounds.
             let rect = NSRect::new(
                 NSPoint::new(x + BUTTON_MARGIN, BUTTON_MARGIN),
-                NSSize::new(button_width - BUTTON_MARGIN * 2.0, BAR_HEIGHT - BUTTON_MARGIN * 2.0),
+                NSSize::new(
+                    button_width - BUTTON_MARGIN * 2.0,
+                    BAR_HEIGHT - BUTTON_MARGIN * 2.0,
+                ),
             );
 
             let button = NSButton::initWithFrame(NSButton::alloc(mtm), rect);
@@ -543,7 +552,10 @@ pub(crate) fn render_windows() {
             // without touching its geometry.
             button.setBordered(false);
             if SHOW_TITLES {
-                button.setTitle(&NSString::from_str(&truncate(&slot.app_name, MAX_TITLE_CHARS)));
+                button.setTitle(&NSString::from_str(&truncate(
+                    &slot.app_name,
+                    MAX_TITLE_CHARS,
+                )));
                 button.setImagePosition(NSCellImagePosition::ImageLeft);
             } else {
                 button.setImagePosition(NSCellImagePosition::ImageOnly);
@@ -572,7 +584,11 @@ pub(crate) fn render_windows() {
 
             let menu = NSMenu::new(mtm);
             let pin_item = NSMenuItem::new(mtm);
-            pin_item.setTitle(&NSString::from_str(if slot.pinned { "Unpin" } else { "Pin" }));
+            pin_item.setTitle(&NSString::from_str(if slot.pinned {
+                "Unpin"
+            } else {
+                "Pin"
+            }));
             unsafe {
                 pin_item.setRepresentedObject(Some(&NSString::from_str(&slot.bundle_id)));
                 pin_item.setAction(Some(sel!(togglePin:)));
@@ -635,7 +651,10 @@ pub(crate) fn render_windows() {
             // visually distinct (KDE's own "running indicator" convention).
             if !slot.windows.is_empty() {
                 let indicator_rect = NSRect::new(
-                    NSPoint::new(x + BUTTON_MARGIN, BAR_HEIGHT - BUTTON_MARGIN - INDICATOR_HEIGHT),
+                    NSPoint::new(
+                        x + BUTTON_MARGIN,
+                        BAR_HEIGHT - BUTTON_MARGIN - INDICATOR_HEIGHT,
+                    ),
                     NSSize::new(button_width - BUTTON_MARGIN * 2.0, INDICATOR_HEIGHT),
                 );
                 let indicator_bar = NSBox::initWithFrame(NSBox::alloc(mtm), indicator_rect);
@@ -693,8 +712,10 @@ pub(crate) fn render_windows() {
         // rather than left to AppKit.
         let slot_keys: Vec<String> = slots.iter().map(|s| s.key.clone()).collect();
         hover_view::reconcile(&slot_keys);
-        let window_ids: Vec<u32> =
-            slots.iter().flat_map(|s| s.windows.iter().map(|w| w.window_id)).collect();
+        let window_ids: Vec<u32> = slots
+            .iter()
+            .flat_map(|s| s.windows.iter().map(|w| w.window_id))
+            .collect();
         previews::retain_only(&window_ids);
 
         // `addSubview:` on a view already in the hierarchy just reorders it to the front
@@ -794,7 +815,8 @@ fn main() {
     panel.setOpaque(false);
     panel.setBackgroundColor(Some(&NSColor::clearColor()));
     panel.setHasShadow(false);
-    let blur = NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), content_view.bounds());
+    let blur =
+        NSVisualEffectView::initWithFrame(NSVisualEffectView::alloc(mtm), content_view.bounds());
     blur.setMaterial(NSVisualEffectMaterial::HUDWindow);
     blur.setBlendingMode(NSVisualEffectBlendingMode::BehindWindow);
     // `Active` rather than the default follows-window-state: as an accessory app kock is almost
@@ -882,10 +904,8 @@ fn main() {
     };
     content_view.addTrackingArea(&apps_tracking_area);
 
-    let clock_field = NSButton::initWithFrame(
-        NSButton::alloc(mtm),
-        clock_rect(panel_frame.size.width),
-    );
+    let clock_field =
+        NSButton::initWithFrame(NSButton::alloc(mtm), clock_rect(panel_frame.size.width));
     clock_field.setBordered(false);
     clock_field.setAttributedTitle(&clock_title());
     if let Some(target) = &target {

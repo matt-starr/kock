@@ -4,7 +4,7 @@ use std::ptr::NonNull;
 
 use dispatch2::DispatchQueue;
 use objc2::rc::autoreleasepool;
-use objc2_core_foundation::{kCFRunLoopDefaultMode, CFMachPort, CFRetained, CFRunLoop};
+use objc2_core_foundation::{CFMachPort, CFRetained, CFRunLoop, kCFRunLoopDefaultMode};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventTapOptions,
     CGEventTapPlacement, CGEventTapProxy, CGEventType,
@@ -161,7 +161,8 @@ fn handle_event(event_type: CGEventType, event: NonNull<CGEvent>) -> *mut CGEven
         // never a bare tap — see `handle_flags_changed`.
         OPTION_TAP_CANDIDATE.with(|c| *c.borrow_mut() = false);
 
-        let keycode = CGEvent::integer_value_field(Some(cg_event), CGEventField::KeyboardEventKeycode);
+        let keycode =
+            CGEvent::integer_value_field(Some(cg_event), CGEventField::KeyboardEventKeycode);
         // Switched off in settings, the keystroke passes through untouched and types its
         // usual character.
         let digit = DIGIT_KEYCODES.iter().find(|&&(kc, _)| kc == keycode);

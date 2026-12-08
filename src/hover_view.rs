@@ -1,8 +1,8 @@
 use std::cell::RefCell;
 
 use objc2::rc::Retained;
-use objc2::{define_class, msg_send, sel, AnyThread, MainThreadMarker, MainThreadOnly};
 use objc2::runtime::AnyObject;
+use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSBackingStoreType, NSButton, NSCellImagePosition, NSEvent, NSImage, NSImageScaling,
     NSLineBreakMode, NSMainMenuWindowLevel, NSPanel, NSTextAlignment, NSTrackingArea,
@@ -13,8 +13,8 @@ use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
 use crate::taskbar::Slot;
 use crate::{
-    previews, settings, taskbar, APPS_BUTTON, APPS_HOVER_SHADE, BUTTONS, BUTTON_TARGET,
-    HOVER_SHADES, PANEL, SHOW_DESKTOP_BUTTON, SHOW_DESKTOP_HOVER_SHADE,
+    APPS_BUTTON, APPS_HOVER_SHADE, BUTTON_TARGET, BUTTONS, HOVER_SHADES, PANEL,
+    SHOW_DESKTOP_BUTTON, SHOW_DESKTOP_HOVER_SHADE, previews, settings, taskbar,
 };
 
 const ROW_HEIGHT: f64 = 22.0;
@@ -280,14 +280,24 @@ fn show_or_update_popup(slot_key: &str, button: &NSButton) {
                 + TILE_PADDING * 2.0,
         )
     } else {
-        NSSize::new(ROW_WIDTH, slot.windows.len() as f64 * ROW_HEIGHT + ROW_PADDING * 2.0)
+        NSSize::new(
+            ROW_WIDTH,
+            slot.windows.len() as f64 * ROW_HEIGHT + ROW_PADDING * 2.0,
+        )
     };
     // Lined up with the icon, but pulled back left where that would run past the screen's
     // right edge — which a wide preview grid easily does from an icon near the clock.
     let bar_right = bar_frame.origin.x + bar_frame.size.width;
-    let x = icon_frame_screen.origin.x.min(bar_right - size.width).max(bar_frame.origin.x);
+    let x = icon_frame_screen
+        .origin
+        .x
+        .min(bar_right - size.width)
+        .max(bar_frame.origin.x);
     let panel_frame = NSRect::new(
-        NSPoint::new(x, icon_frame_screen.origin.y + icon_frame_screen.size.height),
+        NSPoint::new(
+            x,
+            icon_frame_screen.origin.y + icon_frame_screen.size.height,
+        ),
         size,
     );
 
@@ -345,7 +355,11 @@ fn show_or_update_popup(slot_key: &str, button: &NSButton) {
 
     if previews {
         let window_ids = slot.windows.iter().map(|w| w.window_id).collect();
-        previews::capture(window_ids, NSSize::new(TILE_WIDTH, THUMB_HEIGHT), thumbnail_ready);
+        previews::capture(
+            window_ids,
+            NSSize::new(TILE_WIDTH, THUMB_HEIGHT),
+            thumbnail_ready,
+        );
     }
 }
 

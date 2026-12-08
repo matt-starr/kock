@@ -6,7 +6,7 @@ use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
-use objc2::{define_class, msg_send, MainThreadMarker, MainThreadOnly};
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSBackingStoreType, NSBox, NSBoxType, NSButton,
     NSColor, NSDatePicker, NSDatePickerElementFlags, NSDatePickerStyle, NSFocusRingType, NSFont,
@@ -108,7 +108,9 @@ pub(crate) fn apply_opacity() {
 
 pub fn close() {
     if let Some(state) = CALENDAR.with(|c| c.borrow_mut().take()) {
-        unsafe { NSNotificationCenter::defaultCenter().removeObserver(state.resign_observer.as_ref()) };
+        unsafe {
+            NSNotificationCenter::defaultCenter().removeObserver(state.resign_observer.as_ref())
+        };
         state.panel.orderOut(None);
         if let Some(previous_app) = state.previous_app.filter(|app| !app.isTerminated()) {
             previous_app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
@@ -141,7 +143,10 @@ pub fn show(_clock: &NSButton) {
     picker.setDateValue(&NSDate::now());
     picker.sizeToFit();
     let natural = picker.frame().size;
-    let calendar_size = NSSize::new(natural.width * CALENDAR_SCALE, natural.height * CALENDAR_SCALE);
+    let calendar_size = NSSize::new(
+        natural.width * CALENDAR_SCALE,
+        natural.height * CALENDAR_SCALE,
+    );
 
     let clock_label = NSTextField::labelWithString(&time_with_seconds_text(), mtm);
     clock_label.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(

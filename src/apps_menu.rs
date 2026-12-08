@@ -4,7 +4,7 @@ use std::ptr::NonNull;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
-use objc2::{define_class, msg_send, sel, MainThreadMarker, MainThreadOnly};
+use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationOptions, NSBackingStoreType, NSBorderType, NSBox,
     NSBoxType, NSButton, NSCellImagePosition, NSColor, NSControl,
@@ -20,7 +20,7 @@ use objc2_foundation::{
 };
 
 use crate::apps::{self, InstalledApp};
-use crate::{taskbar, BUTTON_TARGET};
+use crate::{BUTTON_TARGET, taskbar};
 
 // KDE Kickoff-style: a search field pinned above a scrollable icon grid, instead of the flat
 // alphabetical `NSMenu` this replaces — that couldn't host a live-filtered grid at all (menu
@@ -34,7 +34,8 @@ const GRID_COLUMNS: usize = 5;
 // (legacy style now, so it's always visible rather than a transient overlay) drew straight
 // over their titles.
 const SCROLLBAR_GUTTER: f64 = 14.0;
-const CELL_WIDTH: f64 = (PANEL_WIDTH - PANEL_PADDING * 2.0 - SCROLLBAR_GUTTER) / GRID_COLUMNS as f64;
+const CELL_WIDTH: f64 =
+    (PANEL_WIDTH - PANEL_PADDING * 2.0 - SCROLLBAR_GUTTER) / GRID_COLUMNS as f64;
 const CELL_HEIGHT: f64 = 86.0;
 const CELL_PADDING: f64 = 5.0;
 const CELL_FONT_SIZE: f64 = 11.0;
@@ -155,7 +156,10 @@ pub fn show(_button: &NSButton) {
     panel.setBackgroundColor(Some(&NSColor::clearColor()));
     panel.setHasShadow(false);
 
-    let bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(PANEL_WIDTH, PANEL_HEIGHT));
+    let bounds = NSRect::new(
+        NSPoint::new(0.0, 0.0),
+        NSSize::new(PANEL_WIDTH, PANEL_HEIGHT),
+    );
     let content_view = NSView::initWithFrame(NSView::alloc(mtm), bounds);
     panel.setContentView(Some(&content_view));
 
@@ -349,7 +353,10 @@ fn rebuild_grid(mtm: MainThreadMarker, state: &MenuState) {
                 col as f64 * CELL_WIDTH + CELL_PADDING,
                 row as f64 * CELL_HEIGHT + CELL_PADDING,
             ),
-            NSSize::new(CELL_WIDTH - CELL_PADDING * 2.0, CELL_HEIGHT - CELL_PADDING * 2.0),
+            NSSize::new(
+                CELL_WIDTH - CELL_PADDING * 2.0,
+                CELL_HEIGHT - CELL_PADDING * 2.0,
+            ),
         );
         let button = make_cell(mtm, app, cell_rect, target.as_ref());
         state.grid_view.addSubview(&button);

@@ -1,5 +1,5 @@
 use objc2::rc::Retained;
-use objc2::{define_class, msg_send, AnyThread};
+use objc2::{AnyThread, define_class, msg_send};
 use objc2_app_kit::{
     NSButton, NSColorWell, NSMenuItem, NSSegmentedControl, NSSlider,
     NSUserInterfaceItemIdentification,

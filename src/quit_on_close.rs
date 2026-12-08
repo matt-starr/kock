@@ -50,7 +50,9 @@ unsafe extern "C" {
 /// `still_has_windows` and `quit_if_windowless`.
 pub fn windows_gone(pid: i32) {
     let _ = DispatchQueue::main().after(
-        GRACE.try_into().expect("GRACE fits in a DispatchTime delta"),
+        GRACE
+            .try_into()
+            .expect("GRACE fits in a DispatchTime delta"),
         move || {
             model::run_on_ax_queue(move || {
                 if !still_has_windows(pid) {
@@ -68,7 +70,10 @@ fn quit_if_windowless(pid: i32) {
     if app.isTerminated() || app.isHidden() {
         return;
     }
-    let bundle_id = app.bundleIdentifier().map(|s| s.to_string()).unwrap_or_default();
+    let bundle_id = app
+        .bundleIdentifier()
+        .map(|s| s.to_string())
+        .unwrap_or_default();
     if KEEP_RUNNING.contains(&bundle_id.as_str()) {
         return;
     }

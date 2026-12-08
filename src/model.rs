@@ -5,12 +5,12 @@ use std::ptr::NonNull;
 use std::time::Duration;
 
 use accessibility_sys::{
-    kAXApplicationActivatedNotification, kAXErrorSuccess, kAXFocusedWindowChangedNotification,
-    kAXTitleChangedNotification, kAXUIElementDestroyedNotification, kAXWindowCreatedNotification,
+    AXObserverAddNotification, AXObserverCreate, AXObserverGetRunLoopSource, AXObserverRef,
+    AXUIElementCreateApplication, AXUIElementRef, kAXApplicationActivatedNotification,
+    kAXErrorSuccess, kAXFocusedWindowChangedNotification, kAXTitleChangedNotification,
+    kAXUIElementDestroyedNotification, kAXWindowCreatedNotification,
     kAXWindowDeminiaturizedNotification, kAXWindowMiniaturizedNotification,
-    kAXWindowMovedNotification, kAXWindowResizedNotification, AXObserverAddNotification,
-    AXObserverCreate, AXObserverGetRunLoopSource, AXObserverRef, AXUIElementCreateApplication,
-    AXUIElementRef,
+    kAXWindowMovedNotification, kAXWindowResizedNotification,
 };
 use block2::RcBlock;
 use core_foundation::base::TCFType;
@@ -201,8 +201,7 @@ fn run_cycle(ax_queue: DispatchRetained<DispatchQueue>) {
 // windows at the end, makes the button order stable across polls that don't actually add or
 // close anything.
 fn reconcile(previous: &[WindowInfo], fresh: Vec<WindowInfo>) -> Vec<WindowInfo> {
-    let fresh_by_id: HashMap<u32, &WindowInfo> =
-        fresh.iter().map(|w| (w.window_id, w)).collect();
+    let fresh_by_id: HashMap<u32, &WindowInfo> = fresh.iter().map(|w| (w.window_id, w)).collect();
     let mut seen = HashSet::with_capacity(fresh.len());
     let mut result = Vec::with_capacity(fresh.len());
 
@@ -223,7 +222,9 @@ fn reconcile(previous: &[WindowInfo], fresh: Vec<WindowInfo>) -> Vec<WindowInfo>
 fn schedule_cycle(ax_queue: DispatchRetained<DispatchQueue>) {
     run_cycle(ax_queue.clone());
     let _ = DispatchQueue::main().after(
-        POLL_INTERVAL.try_into().expect("POLL_INTERVAL fits in a DispatchTime delta"),
+        POLL_INTERVAL
+            .try_into()
+            .expect("POLL_INTERVAL fits in a DispatchTime delta"),
         move || schedule_cycle(ax_queue),
     );
 }
@@ -298,9 +299,8 @@ fn teardown_observer(pid: i32) {
     let Some(handle) = OBSERVERS.with(|o| o.borrow_mut().remove(&pid)) else {
         return;
     };
-    CFRunLoop::get_current().remove_source(&handle.run_loop_source, unsafe {
-        kCFRunLoopDefaultMode
-    });
+    CFRunLoop::get_current()
+        .remove_source(&handle.run_loop_source, unsafe { kCFRunLoopDefaultMode });
     unsafe { CFRelease(handle.observer as CFTypeRef) };
 }
 
@@ -396,10 +396,16 @@ fn poll_once() -> Vec<WindowInfo> {
             continue;
         }
         let pid = app.processIdentifier();
-        let app_name = app.localizedName().map(|s| s.to_string()).unwrap_or_default();
+        let app_name = app
+            .localizedName()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
         // The pin list persists across relaunches by bundle id, not pid — a pid is only ever
         // valid for the process's current lifetime.
-        let bundle_id = app.bundleIdentifier().map(|s| s.to_string()).unwrap_or_default();
+        let bundle_id = app
+            .bundleIdentifier()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
 
         for window in ax::windows_for_pid(pid) {
             // Self-heals any window the notification-driven `snap::maybe_correct`/

@@ -2,13 +2,13 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use block2::RcBlock;
+use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2::runtime::Bool;
-use objc2::AnyThread;
 use objc2_app_kit::{
-    NSApplicationActivationOptions, NSBitmapImageRep, NSCompositingOperation, NSGraphicsContext,
-    NSImage, NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration,
-    NSDeviceRGBColorSpace,
+    NSApplicationActivationOptions, NSBitmapImageRep, NSCompositingOperation,
+    NSDeviceRGBColorSpace, NSGraphicsContext, NSImage, NSRunningApplication, NSWorkspace,
+    NSWorkspaceOpenConfiguration,
 };
 use objc2_foundation::{NSBundle, NSPoint, NSRect, NSSize, NSString, NSURL};
 
@@ -444,9 +444,8 @@ fn raw_icon_for_app(bundle_id: &str, pid: Option<i32>) -> Option<Retained<NSImag
     // faithfully. A running one is asked directly, since an app can swap its own Dock icon at
     // runtime and that live version is the truer answer.
     match pid {
-        Some(pid) => {
-            NSRunningApplication::runningApplicationWithProcessIdentifier(pid).and_then(|a| a.icon())
-        }
+        Some(pid) => NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+            .and_then(|a| a.icon()),
         None => {
             let path = app_url(bundle_id)?.path()?;
             Some(NSWorkspace::sharedWorkspace().iconForFile(&path))
@@ -478,11 +477,8 @@ pub fn launch(bundle_id: &str, pid: Option<i32>) {
         return;
     };
     let config = NSWorkspaceOpenConfiguration::configuration();
-    NSWorkspace::sharedWorkspace().openApplicationAtURL_configuration_completionHandler(
-        &url,
-        &config,
-        None,
-    );
+    NSWorkspace::sharedWorkspace()
+        .openApplicationAtURL_configuration_completionHandler(&url, &config, None);
 
     match pid {
         Some(pid) => {

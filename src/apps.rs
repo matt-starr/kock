@@ -61,5 +61,8 @@ fn display_name(bundle: &NSBundle, path: &std::path::Path) -> String {
             return name;
         }
     }
-    path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string()
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string()
 }
