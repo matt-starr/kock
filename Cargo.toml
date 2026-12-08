@@ -2,6 +2,14 @@
 name = "kock"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
+description = "A KDE Plasma-style, window-centric taskbar for macOS"
+authors = ["Matt Starr <m@ttstarr.com>"]
+license = "GPL-3.0-or-later"
+repository = "https://github.com/matt-starr/kock"
+keywords = ["macos", "taskbar", "dock", "accessibility"]
+categories = ["os::macos-apis", "gui"]
+publish = false
 
 [dependencies]
 accessibility-sys = "0.2.0"
