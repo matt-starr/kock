@@ -25,7 +25,7 @@ use objc2_foundation::{
 };
 
 /// Whether the bar follows the system's light/dark setting or is pinned to one of them.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Appearance {
     System,
     Light,
@@ -117,10 +117,14 @@ fn storage_path() -> PathBuf {
 /// `key=value` lines. Unknown keys and unparseable values are skipped rather than rejected, so
 /// a hand-edited or older file still loads everything it can.
 fn load() -> Settings {
+    match fs::read_to_string(storage_path()) {
+        Ok(contents) => parse(&contents),
+        Err(_) => Settings::default(),
+    }
+}
+
+fn parse(contents: &str) -> Settings {
     let mut settings = Settings::default();
-    let Ok(contents) = fs::read_to_string(storage_path()) else {
-        return settings;
-    };
     for line in contents.lines() {
         let Some((key, value)) = line.split_once('=') else {
             continue;
@@ -162,12 +166,12 @@ fn load() -> Settings {
     settings
 }
 
-fn save(settings: &Settings) {
+fn serialize(settings: &Settings) -> String {
     let highlight = match settings.highlight {
         Some((r, g, b)) => format!("{r},{g},{b}"),
         None => "accent".to_string(),
     };
-    let contents = format!(
+    format!(
         "opacity={}\ncalendar_opacity={}\nappearance={}\ndigit_hotkeys={}\noption_tap={}\nhighlight={}\nwindow_previews={}\ndisable_dock={}\n",
         settings.opacity,
         settings.calendar_opacity,
@@ -177,7 +181,11 @@ fn save(settings: &Settings) {
         highlight,
         settings.window_previews,
         settings.disable_dock,
-    );
+    )
+}
+
+fn save(settings: &Settings) {
+    let contents = serialize(settings);
     let path = storage_path();
     if let Some(dir) = path.parent() {
         let _ = fs::create_dir_all(dir);
@@ -639,5 +647,75 @@ fn closed() {
     }
     if let Some(previous_app) = state.previous_app.filter(|app| !app.isTerminated()) {
         previous_app.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_file_gives_defaults() {
+        let s = parse("");
+        let d = Settings::default();
+        assert_eq!(s.opacity, d.opacity);
+        assert_eq!(s.appearance, d.appearance);
+        assert_eq!(s.digit_hotkeys, d.digit_hotkeys);
+        assert_eq!(s.highlight, None);
+    }
+
+    #[test]
+    fn opacity_is_clamped_to_the_unit_range() {
+        assert_eq!(parse("opacity=7").opacity, 1.0);
+        assert_eq!(parse("opacity=-3").opacity, 0.0);
+        assert_eq!(parse("calendar_opacity=2").calendar_opacity, 1.0);
+    }
+
+    #[test]
+    fn unknown_keys_and_bad_values_are_skipped() {
+        let s = parse("nonsense\nfuture_setting=1\nopacity=lots\nappearance=sepia\nopacity_x=1");
+        let d = Settings::default();
+        assert_eq!(s.opacity, d.opacity);
+        assert_eq!(s.appearance, d.appearance);
+    }
+
+    #[test]
+    fn good_lines_survive_bad_ones() {
+        let s = parse("opacity=oops\nappearance=dark\ndigit_hotkeys=false");
+        assert_eq!(s.appearance, Appearance::Dark);
+        assert!(!s.digit_hotkeys);
+    }
+
+    #[test]
+    fn accent_highlight_means_none_and_rgb_parses() {
+        assert_eq!(parse("highlight=accent").highlight, None);
+        assert_eq!(
+            parse("highlight=0.1, 0.2,0.3").highlight,
+            Some((0.1, 0.2, 0.3))
+        );
+        assert_eq!(parse("highlight=0.1,0.2").highlight, None);
+    }
+
+    #[test]
+    fn serialize_then_parse_round_trips() {
+        let original = Settings {
+            opacity: 0.25,
+            calendar_opacity: 0.6,
+            appearance: Appearance::Light,
+            digit_hotkeys: false,
+            option_tap: false,
+            highlight: Some((0.5, 0.25, 1.0)),
+            window_previews: false,
+            disable_dock: true,
+        };
+        let back = parse(&serialize(&original));
+        assert_eq!(back.opacity, original.opacity);
+        assert_eq!(back.calendar_opacity, original.calendar_opacity);
+        assert_eq!(back.appearance, original.appearance);
+        assert_eq!(back.digit_hotkeys, original.digit_hotkeys);
+        assert_eq!(back.option_tap, original.option_tap);
+        assert_eq!(back.highlight, original.highlight);
+        assert_eq!(back.window_previews, original.window_previews);
+        assert_eq!(back.disable_dock, original.disable_dock);
     }
 }

@@ -16,15 +16,18 @@ fn storage_path() -> PathBuf {
 
 fn load() -> Vec<String> {
     fs::read_to_string(storage_path())
-        .map(|contents| {
-            contents
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
+        .map(|contents| parse(&contents))
         .unwrap_or_default()
+}
+
+/// One bundle identifier per line; blank lines and surrounding whitespace are ignored.
+fn parse(contents: &str) -> Vec<String> {
+    contents
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn save(list: &[String]) {
@@ -70,5 +73,33 @@ pub fn toggle(bundle_id: &str) {
         unpin(bundle_id);
     } else {
         pin(bundle_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_keeps_pin_order() {
+        let list = parse("com.b.app\ncom.a.app\ncom.c.app");
+        assert_eq!(list, ["com.b.app", "com.a.app", "com.c.app"]);
+    }
+
+    #[test]
+    fn parse_skips_blank_lines_and_trims() {
+        let list = parse("\n  com.a.app  \n\n\t\ncom.b.app\n");
+        assert_eq!(list, ["com.a.app", "com.b.app"]);
+    }
+
+    #[test]
+    fn parse_of_nothing_is_empty() {
+        assert!(parse("").is_empty());
+    }
+
+    #[test]
+    fn parse_round_trips_what_save_writes() {
+        let list = vec!["com.a.app".to_string(), "com.b.app".to_string()];
+        assert_eq!(parse(&list.join("\n")), list);
     }
 }

@@ -455,3 +455,59 @@ pub(crate) fn is_real_window(window_element: AXUIElementRef, subrole: &Option<St
         Some(_) => true,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn window(id: u32, title: &str) -> WindowInfo {
+        WindowInfo {
+            window_id: id,
+            pid: 1,
+            bundle_id: "com.example.app".to_string(),
+            app_name: "Example".to_string(),
+            title: title.to_string(),
+            minimized: false,
+        }
+    }
+
+    fn ids(windows: &[WindowInfo]) -> Vec<u32> {
+        windows.iter().map(|w| w.window_id).collect()
+    }
+
+    #[test]
+    fn reordered_poll_keeps_the_previous_order() {
+        let previous = vec![window(1, "a"), window(2, "b"), window(3, "c")];
+        let fresh = vec![window(3, "c"), window(1, "a"), window(2, "b")];
+        assert_eq!(ids(&reconcile(&previous, fresh)), [1, 2, 3]);
+    }
+
+    #[test]
+    fn new_windows_are_appended_in_poll_order() {
+        let previous = vec![window(1, "a")];
+        let fresh = vec![window(9, "z"), window(1, "a"), window(5, "y")];
+        assert_eq!(ids(&reconcile(&previous, fresh)), [1, 9, 5]);
+    }
+
+    #[test]
+    fn closed_windows_drop_out_without_moving_the_rest() {
+        let previous = vec![window(1, "a"), window(2, "b"), window(3, "c")];
+        let fresh = vec![window(3, "c"), window(1, "a")];
+        assert_eq!(ids(&reconcile(&previous, fresh)), [1, 3]);
+    }
+
+    #[test]
+    fn fresh_data_replaces_stale_data_but_not_position() {
+        let previous = vec![window(1, "old title"), window(2, "b")];
+        let fresh = vec![window(2, "b"), window(1, "new title")];
+        let result = reconcile(&previous, fresh);
+        assert_eq!(ids(&result), [1, 2]);
+        assert_eq!(result[0].title, "new title");
+    }
+
+    #[test]
+    fn first_poll_uses_the_fresh_order() {
+        let fresh = vec![window(4, "d"), window(2, "b")];
+        assert_eq!(ids(&reconcile(&[], fresh)), [4, 2]);
+    }
+}
