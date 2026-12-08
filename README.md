@@ -30,12 +30,13 @@ expect rough edges, and treat it as a hobby project rather than a polished produ
   the desktop. Click it to keep the windows minimized, and click again to bring them back.
 - **Windows-style close:** closing an app's last window quits the app, instead of leaving
   it running with no windows. Finder is exempt. It's a normal quit, the same as Cmd-Q, so
-  apps with unsaved work still get to ask.
+  apps with unsaved work still get to ask. This is on by default; turn it off in Settings
+  if you want apps that keep running in the background (Slack, Spotify) left alone.
 - **Tiling that respects the bar:** windows tiled with macOS's own tiling (drag to an edge,
   or the green button's options) are shrunk to clear the bar. Windows you've merely dragged
   or resized are left alone.
 - **Settings:** bar and popup opacity, light/dark/system appearance, highlight colour, and
-  switches for the hotkeys, window previews and the Dock. Open them from the right-click
+  switches for the hotkeys, window previews, the Dock and quit-on-close. Open them from the right-click
   menu on the bar or on any icon.
 
 The bar lives on your main display only.
@@ -126,6 +127,28 @@ rm -rf ~/Library/Application\ Support/kock   # optional: your pins and settings
 If you enabled "Never show the macOS Dock", switch it off in Settings first, or run
 `defaults delete com.apple.dock autohide-delay && killall Dock` afterwards.
 
+## Privacy
+
+kock asks for powerful permissions, so here is exactly what it does with them. You can check
+all of it in the source.
+
+- **No network access.** kock makes no network connections. It has no telemetry, analytics,
+  crash reporting or auto-updater.
+- **Keyboard.** kock installs a keyboard event tap, so it sees every key press and modifier
+  change system-wide. It looks at the key code only while Option is held, and only to spot
+  Option+1–9. Otherwise it reads just the modifier flags, to spot a bare Option tap. It
+  never reads what you type, and it doesn't record or store keys. Every event passes through
+  unchanged except an Option+1–9 press, which kock consumes while that hotkey is on.
+- **Windows.** It reads window titles, positions and sizes of other apps through the
+  Accessibility API to draw the bar and tooltips. These stay in memory.
+- **Screen Recording.** Used only for the hover thumbnails. The images are held in memory
+  while the popup is showing and are never written to disk. Turn off "Show window previews"
+  and kock doesn't capture anything.
+- **Files and commands.** The only files kock writes are the two in the next section. The
+  only other commands it runs are `defaults` (to read and write the Dock's own preferences)
+  and `killall Dock`, and only when "Never show the macOS Dock" is switched on or off, or is
+  on at launch and needs re-applying because macOS has reset it.
+
 ## Where kock keeps its data
 
 | File | Contents |
@@ -165,5 +188,7 @@ If you enabled "Never show the macOS Dock", switch it off in Settings first, or 
 
 ## License
 
+Copyright (C) 2026 Matt Starr
+
 kock is free software, released under the [GNU General Public License v3.0 or
-later](LICENSE).
+later](LICENSE). It comes with no warranty.
