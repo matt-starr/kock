@@ -6,6 +6,7 @@ mod calendar;
 mod hotkeys;
 mod hover_view;
 mod model;
+mod permissions;
 mod pins;
 mod previews;
 mod quit_on_close;
@@ -736,6 +737,15 @@ fn truncate(s: &str, max_chars: usize) -> String {
     truncated
 }
 
+/// Redoes the startup work that needs Accessibility, for when it's granted after launch. The
+/// poll and everything else that uses AX recover by themselves on their next cycle; these are
+/// the pieces that only run once.
+fn on_accessibility_granted() {
+    hotkeys::install();
+    model::observe_running_apps();
+    snap::recheck_all();
+}
+
 fn main() {
     // Most AppKit classes assert they're only touched from the main thread; this marker is
     // the proof objc2 requires before it'll hand out `NSApplication`/`NSScreen` etc. A plain
@@ -943,6 +953,9 @@ fn main() {
     // `render_windows` runs against an empty model here; `model::start` fills it in.
     apply_settings();
     settings::reconcile_dock();
+    // Before the hotkeys: without Accessibility their event tap can't be created, and this is
+    // what recreates it (and the AX observers) once the permission arrives.
+    permissions::request_accessibility(on_accessibility_granted);
     hotkeys::install();
     // Before `model::start`, whose first poll already runs `snap::correct` on every window.
     snap::update_menu_bar_height(mtm);

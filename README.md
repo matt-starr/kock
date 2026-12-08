@@ -77,7 +77,8 @@ kock.
 kock needs two permissions, both in System Settings > Privacy & Security:
 
 - **Accessibility** (required). kock uses it to list windows, raise and minimize them, and
-  catch the Option hotkeys. Without it the bar has nothing to show.
+  catch the Option hotkeys. Without it the bar has nothing to show. kock asks for it the
+  first time it launches: click "Open System Settings" in the dialog and switch kock on.
 - **Screen Recording** (optional). Only needed for window thumbnails in the hover picker.
   If you don't grant it, turn off "Show window previews" in Settings to get a plain list of
   titles instead.

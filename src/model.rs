@@ -94,6 +94,13 @@ pub fn start(on_update: fn()) {
     schedule_cycle(ax_queue);
 
     subscribe_workspace_notifications();
+    observe_running_apps();
+}
+
+/// Registers an AX observer for every running regular app. Safe to call again: apps that
+/// already have one are skipped, and ones whose registration failed are retried — which is
+/// what makes it the way to catch up after Accessibility is granted late.
+pub fn observe_running_apps() {
     for app in NSWorkspace::sharedWorkspace().runningApplications().iter() {
         if app.activationPolicy() == NSApplicationActivationPolicy::Regular {
             ensure_observer(app.processIdentifier());
