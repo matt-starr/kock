@@ -397,7 +397,7 @@ define_class!(
     // SAFETY: NSPanel has no subclassing requirements beyond what's overridden here, and
     // AppsMenuPanel doesn't implement Drop, so no `dealloc` override is needed.
     #[unsafe(super(NSPanel))]
-    #[name = "BarProtoAppsMenuPanel"]
+    #[name = "KockAppsMenuPanel"]
     struct AppsMenuPanel;
 
     impl AppsMenuPanel {
@@ -431,7 +431,7 @@ define_class!(
     // SAFETY: NSSearchField has no subclassing requirements beyond what's overridden here, and
     // AppsSearchField doesn't implement Drop, so no `dealloc` override is needed.
     #[unsafe(super(NSSearchField))]
-    #[name = "BarProtoAppsSearchField"]
+    #[name = "KockAppsSearchField"]
     struct AppsSearchField;
 
     impl AppsSearchField {
@@ -484,7 +484,7 @@ define_class!(
     // SAFETY: NSView has no subclassing requirements beyond what's overridden here, and
     // AppsGridView doesn't implement Drop, so no `dealloc` override is needed.
     #[unsafe(super(NSView))]
-    #[name = "BarProtoAppsGridView"]
+    #[name = "KockAppsGridView"]
     struct AppsGridView;
 
     impl AppsGridView {

@@ -154,7 +154,7 @@ define_class!(
     // SAFETY: NSView has no subclassing requirements beyond what's overridden here, and
     // HoverContentView doesn't implement Drop, so no `dealloc` override is needed.
     #[unsafe(super(NSView))]
-    #[name = "BarProtoHoverContentView"]
+    #[name = "KockHoverContentView"]
     pub struct HoverContentView;
 
     impl HoverContentView {
@@ -226,7 +226,7 @@ impl HoverContentView {
 define_class!(
     // Exists purely to notice when the pointer leaves the popup — see `maybe_close_popup`.
     #[unsafe(super(NSView))]
-    #[name = "BarProtoHoverPopupView"]
+    #[name = "KockHoverPopupView"]
     struct HoverPopupView;
 
     impl HoverPopupView {

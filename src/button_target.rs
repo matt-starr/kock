@@ -10,7 +10,7 @@ define_class!(
     // SAFETY: NSObject has no subclassing requirements, and ButtonTarget doesn't implement
     // Drop, so no `dealloc` override is needed.
     #[unsafe(super(NSObject))]
-    #[name = "BarProtoButtonTarget"]
+    #[name = "KockButtonTarget"]
     pub struct ButtonTarget;
 
     impl ButtonTarget {
