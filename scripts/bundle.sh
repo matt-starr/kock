@@ -18,6 +18,9 @@ SERVICE="gui/$(id -u)/com.starryware.kock"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 cd "$ROOT"
+# Keep in step with LSMinimumSystemVersion in Info.plist. 14.0 is the floor because the
+# window previews use ScreenCaptureKit's SCScreenshotManager, which arrived in macOS 14.
+export MACOSX_DEPLOYMENT_TARGET=14.0
 cargo build --release
 
 # Build AppIcon.icns from kock-app.png, a black copy of kock.png (the white Applications
