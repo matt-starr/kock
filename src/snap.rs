@@ -93,7 +93,10 @@ static MENU_BAR_HEIGHT: AtomicU64 = AtomicU64::new(0);
 /// Re-measures the menu bar for `is_tiled`. Call at startup and whenever the screen
 /// configuration changes, before the `recheck_all` that follows.
 pub fn update_menu_bar_height(mtm: MainThreadMarker) {
-    let Some(screen) = NSScreen::mainScreen(mtm) else {
+    // Not `NSScreen::mainScreen`: that's the screen with the keyboard-focused window, which can
+    // be a secondary display with no menu bar. `screens()[0]` is always the primary display,
+    // the one `CGMainDisplayID` (used by `is_tiled`) refers to.
+    let Some(screen) = NSScreen::screens(mtm).iter().next() else {
         return;
     };
     let frame = screen.frame();

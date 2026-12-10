@@ -379,6 +379,22 @@ fn subscribe_screen_notifications() {
     // Leaked deliberately, same as the workspace launch/terminate observers in model.rs:
     // kock runs for the process lifetime and never tears this down.
     std::mem::forget(block);
+
+    // Entering/leaving a fullscreen Space switches the active Space; react right away rather
+    // than waiting for the next poll tick.
+    let space_block = RcBlock::new(move |_note: NonNull<NSNotification>| {
+        update_fullscreen_visibility();
+    });
+    let ws_center = objc2_app_kit::NSWorkspace::sharedWorkspace().notificationCenter();
+    let _ = unsafe {
+        ws_center.addObserverForName_object_queue_usingBlock(
+            Some(objc2_app_kit::NSWorkspaceActiveSpaceDidChangeNotification),
+            None,
+            None,
+            &space_block,
+        )
+    };
+    std::mem::forget(space_block);
 }
 
 /// A rounded accent-tinted panel filling an icon's whole hit box, drawn *behind* the button
@@ -464,7 +480,29 @@ fn update_clock() {
     });
 }
 
+/// Hides the bar while the frontmost app is in a fullscreen Space (YouTube's fullscreen
+/// button, the green button), and brings it back afterwards. `canJoinAllSpaces` panels
+/// otherwise stay drawn over fullscreen content.
+pub(crate) fn update_fullscreen_visibility() {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let fullscreen = NSApplication::sharedApplication(mtm)
+        .currentSystemPresentationOptions()
+        .contains(objc2_app_kit::NSApplicationPresentationOptions::FullScreen);
+    PANEL.with(|p| {
+        if let Some(panel) = p.borrow().as_ref() {
+            if fullscreen && panel.isVisible() {
+                panel.orderOut(None);
+            } else if !fullscreen && !panel.isVisible() {
+                panel.orderFrontRegardless();
+            }
+        }
+    });
+}
+
 pub(crate) fn render_windows() {
+    update_fullscreen_visibility();
     update_clock();
     PANEL.with(|p| {
         let Some(panel) = p.borrow().clone() else {
