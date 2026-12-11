@@ -484,19 +484,27 @@ fn update_clock() {
 /// button, the green button), and brings it back afterwards. `canJoinAllSpaces` panels
 /// otherwise stay drawn over fullscreen content.
 pub(crate) fn update_fullscreen_visibility() {
-    let Some(mtm) = MainThreadMarker::new() else {
+    thread_local! {
+        // Tracked here rather than read from `isVisible`, which doesn't reliably reflect
+        // an all-Spaces panel while a fullscreen Space is active.
+        static HIDDEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    let fullscreen = snap::front_fullscreen();
+    if HIDDEN.get() == fullscreen {
         return;
-    };
-    let fullscreen = NSApplication::sharedApplication(mtm)
-        .currentSystemPresentationOptions()
-        .contains(objc2_app_kit::NSApplicationPresentationOptions::FullScreen);
+    }
     PANEL.with(|p| {
         if let Some(panel) = p.borrow().as_ref() {
-            if fullscreen && panel.isVisible() {
+            if fullscreen {
+                panel.setAlphaValue(0.0);
+                panel.setIgnoresMouseEvents(true);
                 panel.orderOut(None);
-            } else if !fullscreen && !panel.isVisible() {
+            } else {
+                panel.setAlphaValue(1.0);
+                panel.setIgnoresMouseEvents(false);
                 panel.orderFrontRegardless();
             }
+            HIDDEN.set(fullscreen);
         }
     });
 }

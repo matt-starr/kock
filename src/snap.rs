@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use accessibility_sys::AXUIElementRef;
 use core_foundation_sys::base::{CFRetain, CFTypeRef};
@@ -169,4 +169,14 @@ pub(crate) fn correct(element: AXUIElementRef) {
             height: corrected_height,
         },
     );
+}
+
+static FRONT_FULLSCREEN: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_front_fullscreen(value: bool) {
+    FRONT_FULLSCREEN.store(value, Ordering::Relaxed);
+}
+
+pub(crate) fn front_fullscreen() -> bool {
+    FRONT_FULLSCREEN.load(Ordering::Relaxed)
 }

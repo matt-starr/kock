@@ -100,6 +100,16 @@ pub fn minimized(window_element: AXUIElementRef) -> bool {
         .unwrap_or(false)
 }
 
+/// `AXFullScreen`: true while the window is in its own fullscreen Space. Not in
+/// `accessibility_sys`, so named here.
+pub fn fullscreen(window_element: AXUIElementRef) -> bool {
+    copy_attribute(window_element, "AXFullScreen")
+        .ok()
+        .and_then(|v| v.downcast_into::<CFBoolean>())
+        .map(bool::from)
+        .unwrap_or(false)
+}
+
 pub fn set_minimized(window_element: AXUIElementRef, minimized: bool) {
     let attr = CFString::new(kAXMinimizedAttribute);
     let value = if minimized {

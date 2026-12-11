@@ -386,6 +386,7 @@ fn notification_app(note: &NSNotification) -> Option<objc2::rc::Retained<NSRunni
 /// module doc comment on `start` for why deltas from observers are never applied directly.
 fn poll_once() -> Vec<WindowInfo> {
     let mut windows = Vec::new();
+    let mut front_fullscreen = false;
 
     // NSRunningApplication's properties are documented as thread-safe/atomic reads (they
     // just lag the main run loop by one turn), so this is fine to call from here — unlike
@@ -409,6 +410,9 @@ fn poll_once() -> Vec<WindowInfo> {
             // every window every `POLL_INTERVAL`, so piggybacking the correction here means
             // nothing can stay stuck under the bar for longer than one poll tick.
             snap::correct(window);
+            if app.isActive() && ax::fullscreen(window) {
+                front_fullscreen = true;
+            }
             if let Some(window_id) = ax::window_id(window) {
                 let subrole = ax::subrole(window);
                 if is_real_window(window, &subrole) {
@@ -425,6 +429,7 @@ fn poll_once() -> Vec<WindowInfo> {
         }
     }
 
+    snap::set_front_fullscreen(front_fullscreen);
     windows
 }
 
