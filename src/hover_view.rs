@@ -1,10 +1,13 @@
 use std::cell::RefCell;
+use std::time::Duration;
+
+use dispatch2::DispatchQueue;
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSBackingStoreType, NSButton, NSCellImagePosition, NSEvent, NSImage, NSImageScaling,
+    NSBackingStoreType, NSButton, NSCellImagePosition, NSColor, NSEvent, NSImage, NSImageScaling,
     NSLineBreakMode, NSMainMenuWindowLevel, NSPanel, NSTextAlignment, NSTrackingArea,
     NSTrackingAreaOptions, NSUserInterfaceItemIdentification, NSView, NSWindowCollectionBehavior,
     NSWindowStyleMask,
@@ -29,6 +32,15 @@ const TILE_TITLE_HEIGHT: f64 = 20.0;
 const TILE_GAP: f64 = 8.0;
 const TILE_PADDING: f64 = 8.0;
 
+// The force-quit ✕ shown on whichever tile/row the pointer is over.
+const CLOSE_SIZE: f64 = 20.0;
+const CLOSE_INSET: f64 = 2.0;
+
+// How long the popup survives the pointer leaving both it and its icon. Without it, moving
+// diagonally from the icon towards a tile that isn't straight above it crosses a sliver of
+// bar first and the popup vanishes; KDE's tooltips have the same kind of grace period.
+const CLOSE_GRACE: Duration = Duration::from_millis(400);
+
 struct Popup {
     // The `Slot::key` of the icon this popup belongs to, not a bundle id — an app running twice
     // has an icon (and its own window list) per instance, so the popup has to know which one it
@@ -42,6 +54,9 @@ struct Popup {
     // The preview tiles, each tagged with its window id, so a thumbnail that finishes capturing
     // after the popup opened can find the tile it belongs to. Empty for the plain title list.
     tiles: Vec<Retained<NSButton>>,
+    // One per tile/row: the area (in the popup view's coordinates) that reveals it, and the
+    // ✕ button itself.
+    close_buttons: Vec<(NSRect, Retained<NSButton>)>,
 }
 
 thread_local! {
@@ -134,9 +149,18 @@ pub fn close_popup() {
 }
 
 /// Shared by both the icon's and the popup's own `mouseExited:` — either can be the region
-/// the pointer just left, and in both cases the rule is the same: close immediately, no
-/// timeout, unless the pointer has landed in the *other* region (icon <-> popup) instead.
+/// the pointer just left. Closes after `CLOSE_GRACE` unless by then the pointer is back over
+/// the icon or the popup. Overlapping checks are harmless: each just re-reads the pointer.
 fn maybe_close_popup() {
+    let _ = DispatchQueue::main().after(
+        CLOSE_GRACE
+            .try_into()
+            .expect("grace period fits in a DispatchTime delta"),
+        close_popup_unless_hovered,
+    );
+}
+
+fn close_popup_unless_hovered() {
     let should_close = POPUP.with(|p| match p.borrow().as_ref() {
         Some(popup) => {
             let location = NSEvent::mouseLocation();
@@ -232,7 +256,18 @@ define_class!(
     impl HoverPopupView {
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
+            show_close_button_at(None);
             maybe_close_popup();
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, event: &NSEvent) {
+            self.track(event);
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) {
+            self.track(event);
         }
     }
 );
@@ -242,6 +277,61 @@ impl HoverPopupView {
         let this = Self::alloc(mtm).set_ivars(());
         unsafe { msg_send![super(this), init] }
     }
+
+    fn track(&self, event: &NSEvent) {
+        show_close_button_at(Some(
+            self.convertPoint_fromView(event.locationInWindow(), None),
+        ));
+    }
+}
+
+/// Reveals the ✕ of the tile/row under `point` (popup view coordinates) and hides the rest.
+fn show_close_button_at(point: Option<NSPoint>) {
+    POPUP.with(|p| {
+        if let Some(popup) = p.borrow().as_ref() {
+            for (area, button) in &popup.close_buttons {
+                let over = point.is_some_and(|point| rect_contains(*area, point));
+                button.setHidden(!over);
+            }
+        }
+    });
+}
+
+/// A hidden ✕ in the top-right corner of `area` that force quits the app owning `window_id`.
+fn add_close_button(
+    view: &NSView,
+    area: NSRect,
+    window_id: u32,
+    target: Option<&AnyObject>,
+    mtm: MainThreadMarker,
+) -> (NSRect, Retained<NSButton>) {
+    let rect = NSRect::new(
+        NSPoint::new(
+            area.origin.x + area.size.width - CLOSE_SIZE - CLOSE_INSET,
+            area.origin.y + area.size.height - CLOSE_SIZE - CLOSE_INSET,
+        ),
+        NSSize::new(CLOSE_SIZE, CLOSE_SIZE),
+    );
+    let button = NSButton::initWithFrame(NSButton::alloc(mtm), rect);
+    button.setBordered(false);
+    button.setImagePosition(NSCellImagePosition::ImageOnly);
+    button.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+    let description = NSString::from_str("Force quit");
+    let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str("xmark.circle.fill"),
+        Some(&description),
+    );
+    button.setImage(image.as_deref());
+    button.setContentTintColor(Some(&NSColor::systemRedColor()));
+    button.setToolTip(Some(&NSString::from_str("Force quit this app")));
+    button.setTag(window_id as isize);
+    if let Some(target) = target {
+        unsafe { button.setTarget(Some(target)) };
+        unsafe { button.setAction(Some(sel!(forceQuitWindow:))) };
+    }
+    button.setHidden(true);
+    view.addSubview(&button);
+    (area, button)
 }
 
 fn show_or_update_popup(slot_key: &str, button: &NSButton) {
@@ -324,18 +414,19 @@ fn show_or_update_popup(slot_key: &str, button: &NSButton) {
 
     let target = BUTTON_TARGET.with(|t| t.borrow().clone());
     let target: Option<&AnyObject> = target.as_deref().map(|t| t.as_ref());
-    let tiles = if previews {
+    let (tiles, close_buttons) = if previews {
         add_preview_tiles(&popup_view, &slot, columns, target, mtm)
     } else {
-        add_title_rows(&popup_view, &slot, target, mtm);
-        Vec::new()
+        (Vec::new(), add_title_rows(&popup_view, &slot, target, mtm))
     };
 
     let tracking_area = unsafe {
         NSTrackingArea::initWithRect_options_owner_userInfo(
             NSTrackingArea::alloc(),
             popup_view.bounds(),
-            NSTrackingAreaOptions::MouseEnteredAndExited | NSTrackingAreaOptions::ActiveAlways,
+            NSTrackingAreaOptions::MouseEnteredAndExited
+                | NSTrackingAreaOptions::MouseMoved
+                | NSTrackingAreaOptions::ActiveAlways,
             Some(&popup_view),
             None,
         )
@@ -350,6 +441,7 @@ fn show_or_update_popup(slot_key: &str, button: &NSButton) {
             panel: popup_panel,
             icon_frame_screen,
             tiles,
+            close_buttons,
         })
     });
 
@@ -380,21 +472,32 @@ fn wire_raise(button: &NSButton, window_id: u32, target: Option<&AnyObject>) {
     }
 }
 
-fn add_title_rows(view: &NSView, slot: &Slot, target: Option<&AnyObject>, mtm: MainThreadMarker) {
+fn add_title_rows(
+    view: &NSView,
+    slot: &Slot,
+    target: Option<&AnyObject>,
+    mtm: MainThreadMarker,
+) -> Vec<(NSRect, Retained<NSButton>)> {
     let row_count = slot.windows.len();
+    let mut close_buttons = Vec::new();
     for (i, window) in slot.windows.iter().enumerate() {
         let y = (row_count - 1 - i) as f64 * ROW_HEIGHT + ROW_PADDING;
-        let rect = NSRect::new(
+        let area = NSRect::new(
             NSPoint::new(ROW_PADDING, y),
             NSSize::new(ROW_WIDTH - ROW_PADDING * 2.0, ROW_HEIGHT),
         );
+        // The title stops short of the ✕ so the two never overlap.
+        let mut rect = area;
+        rect.size.width -= CLOSE_SIZE + CLOSE_INSET;
         let row = NSButton::initWithFrame(NSButton::alloc(mtm), rect);
         row.setBordered(false);
         row.setAlignment(NSTextAlignment::Left);
         row.setTitle(&NSString::from_str(&window.title));
         wire_raise(&row, window.window_id, target);
         view.addSubview(&row);
+        close_buttons.push(add_close_button(view, area, window.window_id, target, mtm));
     }
+    close_buttons
 }
 
 fn add_preview_tiles(
@@ -403,13 +506,14 @@ fn add_preview_tiles(
     columns: usize,
     target: Option<&AnyObject>,
     mtm: MainThreadMarker,
-) -> Vec<Retained<NSButton>> {
+) -> (Vec<Retained<NSButton>>, Vec<(NSRect, Retained<NSButton>)>) {
     let rows = slot.windows.len().div_ceil(columns);
     let tile_height = THUMB_HEIGHT + TILE_TITLE_HEIGHT;
     // Shown until a fresh capture lands: the last thumbnail if there is one, else the app's
     // icon — which is also all a window gets when Screen Recording hasn't been granted.
     let icon = taskbar::icon_for(slot);
     let mut tiles = Vec::new();
+    let mut close_buttons = Vec::new();
     for (i, window) in slot.windows.iter().enumerate() {
         let (row, column) = (i / columns, i % columns);
         let rect = NSRect::new(
@@ -432,8 +536,9 @@ fn add_preview_tiles(
         wire_raise(&tile, window.window_id, target);
         view.addSubview(&tile);
         tiles.push(tile);
+        close_buttons.push(add_close_button(view, rect, window.window_id, target, mtm));
     }
-    tiles
+    (tiles, close_buttons)
 }
 
 /// Where `previews::capture` delivers each thumbnail. The popup may have closed, or moved on to

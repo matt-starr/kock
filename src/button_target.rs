@@ -74,6 +74,13 @@ define_class!(
             crate::hover_view::close_popup();
         }
 
+        // The ✕ on a hover-popup tile/row; the tag is the window id, same as `raiseWindow:`.
+        #[unsafe(method(forceQuitWindow:))]
+        fn force_quit_window(&self, sender: &NSButton) {
+            crate::model::force_quit(sender.tag() as u32);
+            crate::hover_view::close_popup();
+        }
+
         // Wired up on each icon's right-click menu (see main.rs's render_windows) — the
         // bundle id travels via `representedObject` rather than `tag`/`identifier` since
         // those belong to the icon button, not this menu item. Re-rendering immediately

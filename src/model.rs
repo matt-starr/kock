@@ -137,6 +137,23 @@ pub fn raise(window_id: u32) {
     });
 }
 
+/// The hover popup's close button. Force quits (SIGKILL) the whole app owning `window_id`,
+/// not just that window — it's for apps wedged badly enough that closing them normally
+/// doesn't work, so it deliberately skips any "save changes?" handshake.
+pub fn force_quit(window_id: u32) {
+    let Some(pid) = CURRENT.with(|c| {
+        c.borrow()
+            .iter()
+            .find(|w| w.window_id == window_id)
+            .map(|w| w.pid)
+    }) else {
+        return;
+    };
+    if let Some(app) = NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
+        app.forceTerminate();
+    }
+}
+
 /// Click-to-minimize, the other half of `raise` — KDE's "clicking the task you're already in
 /// puts it away" behaviour (see `button_target`). Minimizes every one of the app's real
 /// windows rather than just its frontmost one, matching what a taskbar icon actually stands
